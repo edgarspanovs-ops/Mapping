@@ -1,9 +1,2071 @@
-terratrace-app/
-├── package.json
-├── capacitor.config.json
-├── www/
-│   └── index.html              # Your terratrace.html file renamed to index.html
-└── .github/
-    └── workflows/
-        └── build-apk.yml
-        
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TerraTrace — GPS Movement & Territory Mapper</title>
+
+  <!-- Fonts: Inter for UI, JetBrains Mono for tabular-nums telemetry -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            obsidian: '#090d16',
+            slatepanel: 'rgba(15, 23, 42, 0.82)',
+          },
+        },
+      },
+    };
+  </script>
+
+  <!-- Leaflet 1.9.4 CSS -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background-color: #090d16;
+      color: #f8fafc;
+      font-family: 'Inter', system-ui, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      background-color: #090d16;
+    }
+
+    /* Pure Sketch Blueprint Grid Mode */
+    #map.sketch-mode {
+      background-color: #070c17;
+      background-image:
+        linear-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+        linear-gradient(rgba(56, 189, 248, 0.16) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.16) 1px, transparent 1px);
+      background-size: 24px 24px, 24px 24px, 120px 120px, 120px 120px;
+    }
+
+    .glass {
+      background: rgba(11, 17, 30, 0.84);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Custom Leaflet UI cleanup */
+    .leaflet-control-attribution {
+      background: rgba(9, 13, 22, 0.65) !important;
+      color: rgba(148, 163, 184, 0.7) !important;
+      font-size: 9px !important;
+      padding: 1px 6px !important;
+      border-top-left-radius: 6px;
+    }
+    .leaflet-control-attribution a {
+      color: rgba(56, 189, 248, 0.8) !important;
+    }
+
+    /* Pulsing GPS dot */
+    @keyframes gpsPulse {
+      0% { transform: scale(0.9); opacity: 0.85; }
+      70% { transform: scale(2.4); opacity: 0; }
+      100% { transform: scale(2.4); opacity: 0; }
+    }
+    .gps-pulse-ring {
+      animation: gpsPulse 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+    }
+
+    /* Custom Scrollbar for drawer */
+    .thin-scroll::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    .thin-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .thin-scroll::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.25);
+      border-radius: 999px;
+    }
+
+    /* Range slider styling */
+    input[type="range"] {
+      accent-color: #10b981;
+    }
+  </style>
+</head>
+<body class="relative select-none">
+
+  <!-- Full-Bleed Map Canvas -->
+  <div id="map"></div>
+
+  <!-- =========================================================
+       TOP FLOATING TELEMETRY HUD
+  ========================================================== -->
+  <header class="fixed top-2.5 left-2.5 right-2.5 z-[500] pointer-events-none flex flex-col gap-2 max-w-2xl mx-auto">
+    <!-- Top Status & Coordinates Bar -->
+    <div class="pointer-events-auto glass rounded-2xl px-3.5 py-2.5 shadow-2xl flex flex-col gap-2">
+      <div class="flex items-center justify-between gap-2">
+        <!-- Brand + Status Pill -->
+        <div class="flex items-center gap-2 min-w-0">
+          <div class="w-7 h-7 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0">
+            <svg class="w-4 h-4 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"></polygon>
+              <line x1="9" y1="3" x2="9" y2="18"></line>
+              <line x1="15" y1="6" x2="15" y2="21"></line>
+            </svg>
+          </div>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="font-bold text-sm tracking-tight text-white">TerraTrace</span>
+              <span id="status-badge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700">
+                <span id="status-dot" class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                <span id="status-text">Standby</span>
+              </span>
+            </div>
+            <div id="coords-readout" class="font-mono text-[10px] text-slate-400 truncate tabular-nums">
+              Waiting for GPS fix...
+            </div>
+          </div>
+        </div>
+
+        <!-- GPS Accuracy Badge -->
+        <div class="flex items-center gap-1.5 shrink-0">
+          <div id="gps-accuracy-badge" class="px-2.5 py-1 rounded-xl bg-slate-900/80 border border-slate-700/80 flex items-center gap-1.5 text-xs font-mono tabular-nums" title="Current GPS Accuracy">
+            <svg class="w-3.5 h-3.5 text-cyan-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="2"></circle>
+              <path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"></path>
+            </svg>
+            <span id="gps-accuracy-val" class="text-slate-300">--</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Metrics Grid -->
+      <div class="grid grid-cols-4 gap-1.5 pt-1.5 border-t border-slate-800/80">
+        <div class="bg-slate-900/50 rounded-xl px-2 py-1.5">
+          <div class="text-[9px] uppercase tracking-wider text-slate-400 font-medium">Distance</div>
+          <div id="hud-distance" class="font-mono font-bold text-sm sm:text-base text-emerald-400 tabular-nums leading-tight">0 m</div>
+        </div>
+        <div class="bg-slate-900/50 rounded-xl px-2 py-1.5">
+          <div class="text-[9px] uppercase tracking-wider text-slate-400 font-medium">Duration</div>
+          <div id="hud-duration" class="font-mono font-bold text-sm sm:text-base text-white tabular-nums leading-tight">00:00</div>
+        </div>
+        <div class="bg-slate-900/50 rounded-xl px-2 py-1.5">
+          <div class="text-[9px] uppercase tracking-wider text-slate-400 font-medium">Speed</div>
+          <div id="hud-speed" class="font-mono font-bold text-sm sm:text-base text-cyan-400 tabular-nums leading-tight">0.0</div>
+        </div>
+        <div class="bg-slate-900/50 rounded-xl px-2 py-1.5">
+          <div class="text-[9px] uppercase tracking-wider text-slate-400 font-medium">All-Time</div>
+          <div id="hud-alltime" class="font-mono font-bold text-sm sm:text-base text-amber-400 tabular-nums leading-tight">0 m</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Current Territory Indicator (shows when inside a mapped territory) -->
+    <div id="current-territory-banner" class="hidden pointer-events-auto glass rounded-xl px-3 py-1.5 shadow-lg flex items-center justify-between gap-2 border-emerald-500/40">
+      <div class="flex items-center gap-2 min-w-0">
+        <span id="current-territory-dot" class="w-2.5 h-2.5 rounded-full shrink-0"></span>
+        <span class="text-xs text-slate-300 truncate">Inside Territory: <strong id="current-territory-name" class="text-white"></strong></span>
+      </div>
+      <span id="current-territory-area" class="font-mono text-[11px] text-emerald-400 shrink-0 tabular-nums"></span>
+    </div>
+
+    <!-- Pin Mode Active Banner -->
+    <div id="pin-mode-banner" class="hidden pointer-events-auto glass rounded-xl px-3 py-2 shadow-lg flex items-center justify-between gap-2 border-amber-500/50">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
+        <div class="text-xs text-amber-200 truncate">
+          <strong class="text-amber-300">Pin Mode:</strong> Tap map or "Drop Pin" (<span id="pin-count" class="font-mono font-bold">0</span> pts)
+        </div>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="btn-pin-gps" class="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition active:scale-95">Drop Pin</button>
+        <button id="btn-pin-undo" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs transition">Undo</button>
+        <button id="btn-pin-finish" class="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs transition disabled:opacity-40" disabled>Close</button>
+        <button id="btn-pin-cancel" class="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs transition">✕</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- =========================================================
+       RIGHT FLOATING MAP CONTROLS
+  ========================================================== -->
+  <aside class="fixed right-2.5 top-1/2 -translate-y-1/2 z-[500] flex flex-col gap-2">
+    <!-- Recenter / Follow Lock -->
+    <button id="btn-follow" title="Follow GPS Position" class="glass w-11 h-11 rounded-2xl flex items-center justify-center text-emerald-400 border-emerald-500/40 shadow-lg hover:bg-slate-800/90 transition active:scale-95">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
+      </svg>
+    </button>
+
+    <!-- Map Style Switcher -->
+    <button id="btn-map-style" title="Switch Map Style (Dark / Street / Light / Pure Sketch)" class="glass w-11 h-11 rounded-2xl flex flex-col items-center justify-center text-slate-200 shadow-lg hover:bg-slate-800/90 transition active:scale-95">
+      <svg class="w-4 h-4 text-cyan-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+        <polyline points="2 17 12 22 22 17"></polyline>
+        <polyline points="2 12 12 17 22 12"></polyline>
+      </svg>
+      <span id="map-style-label" class="text-[8px] font-bold uppercase tracking-tighter text-slate-400 mt-0.5">Dark</span>
+    </button>
+
+    <!-- All Movements Overlay Toggle -->
+    <button id="btn-all-tracks" title="Toggle All Historical Movements Overlay" class="glass w-11 h-11 rounded-2xl flex flex-col items-center justify-center text-slate-300 shadow-lg hover:bg-slate-800/90 transition active:scale-95">
+      <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 17l6-6 4 4 8-8"></path>
+        <path d="M17 7h4v4"></path>
+      </svg>
+      <span class="text-[8px] font-bold uppercase tracking-tighter mt-0.5">History</span>
+    </button>
+
+    <!-- Metric / Imperial Toggle -->
+    <button id="btn-units" title="Toggle Metric / Imperial Units" class="glass w-11 h-11 rounded-2xl flex items-center justify-center font-mono text-xs font-bold text-amber-400 shadow-lg hover:bg-slate-800/90 transition active:scale-95">
+      KM
+    </button>
+
+    <!-- Screen Wake Lock Toggle -->
+    <button id="btn-wakelock" title="Keep Screen Awake While Recording" class="glass w-11 h-11 rounded-2xl flex items-center justify-center text-slate-400 shadow-lg hover:bg-slate-800/90 transition active:scale-95">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="4"></circle>
+        <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+      </svg>
+    </button>
+  </aside>
+
+  <!-- =========================================================
+       FLOATING TIMELINE REPLAY BAR (Visible during active replay)
+  ========================================================== -->
+  <div id="floating-replay-bar" class="hidden fixed bottom-24 left-2.5 right-2.5 z-[500] max-w-xl mx-auto glass rounded-2xl p-3 shadow-2xl border-cyan-500/40">
+    <div class="flex items-center justify-between gap-2 mb-2">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0"></span>
+        <span id="replay-bar-title" class="text-xs font-semibold text-white truncate">Replaying Track</span>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <span id="replay-bar-stats" class="font-mono text-[11px] text-cyan-300 tabular-nums">00:00 • 0 m</span>
+        <button id="btn-replay-close" class="w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center text-xs">✕</button>
+      </div>
+    </div>
+    <div class="flex items-center gap-2.5">
+      <button id="btn-replay-playpause" class="w-9 h-9 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 flex items-center justify-center shrink-0 transition active:scale-95">
+        <svg id="replay-play-icon" class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+      </button>
+      <input id="replay-scrubber" type="range" min="0" max="100" value="0" class="w-full h-2 rounded-lg cursor-pointer" />
+      <button id="btn-replay-speed" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 font-mono text-xs font-bold text-cyan-400 shrink-0">5x</button>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       BOTTOM PRIMARY ACTION DOCK
+  ========================================================== -->
+  <nav class="fixed bottom-3 left-2.5 right-2.5 z-[500] max-w-xl mx-auto">
+    <div class="glass rounded-2xl p-2 shadow-2xl flex items-center justify-between gap-2">
+      <!-- Primary Record / Pause / Finish Controls -->
+      <div class="flex items-center gap-1.5 flex-1">
+        <button id="btn-record" class="flex-1 h-12 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 transition active:scale-95">
+          <span class="w-2.5 h-2.5 rounded-full bg-slate-950"></span>
+          <span id="btn-record-label">Start GPS</span>
+        </button>
+        <button id="btn-stop" class="hidden h-12 px-4 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-sm items-center justify-center gap-1.5 shadow-lg shadow-rose-500/20 transition active:scale-95">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+          <span>Finish</span>
+        </button>
+      </div>
+
+      <!-- Pin Territory Corner -->
+      <button id="btn-pin-mode" title="GPS Boundary Pin Mode" class="h-12 px-3 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-amber-400 border border-slate-700/80 flex flex-col items-center justify-center transition active:scale-95 shrink-0">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+          <circle cx="12" cy="10" r="3"></circle>
+        </svg>
+        <span class="text-[9px] font-semibold mt-0.5">Pin Area</span>
+      </button>
+
+      <!-- Demo Walk Simulator -->
+      <button id="btn-simulate" title="Demo Walk Simulator (Test without moving)" class="h-12 px-3 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-cyan-400 border border-slate-700/80 flex flex-col items-center justify-center transition active:scale-95 shrink-0">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="5 3 19 12 5 21 5 3"></polygon>
+        </svg>
+        <span id="btn-sim-label" class="text-[9px] font-semibold mt-0.5">Demo Sim</span>
+      </button>
+
+      <!-- Open Drawer -->
+      <button id="btn-open-drawer" title="Tracks, Territories, Replay & Settings" class="h-12 px-3.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-white border border-slate-700/80 flex flex-col items-center justify-center transition active:scale-95 shrink-0">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="3" y1="12" x2="21" y2="12"></line>
+          <line x1="3" y1="6" x2="21" y2="6"></line>
+          <line x1="3" y1="18" x2="21" y2="18"></line>
+        </svg>
+        <span class="text-[9px] font-semibold mt-0.5">Menu</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- =========================================================
+       SLIDE-OVER / BOTTOM-SHEET DRAWER
+  ========================================================== -->
+  <div id="drawer-backdrop" class="hidden fixed inset-0 z-[700] bg-black/50 backdrop-blur-xs transition-opacity"></div>
+  <section id="drawer" class="fixed bottom-0 left-0 right-0 md:top-0 md:left-auto md:w-[420px] h-[80dvh] md:h-full z-[750] glass rounded-t-3xl md:rounded-none md:rounded-l-3xl shadow-2xl transform translate-y-full md:translate-y-0 md:translate-x-full transition-transform duration-300 flex flex-col overflow-hidden">
+    <!-- Drawer Header -->
+    <div class="px-5 pt-4 pb-3 border-b border-slate-800/90 flex items-center justify-between shrink-0">
+      <div>
+        <h2 class="text-base font-bold text-white">Explorer Dashboard</h2>
+        <p class="text-[11px] text-slate-400">Tracks, territories, time replay & data</p>
+      </div>
+      <button id="btn-close-drawer" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center">✕</button>
+    </div>
+
+    <!-- Summary Totals Strip -->
+    <div class="grid grid-cols-3 gap-2 px-5 py-3 bg-slate-900/60 border-b border-slate-800/80 shrink-0">
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-slate-400">Territories</div>
+        <div id="dash-total-territories" class="font-mono font-bold text-sm text-emerald-400 tabular-nums">0</div>
+      </div>
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-slate-400">Combined Area</div>
+        <div id="dash-total-area" class="font-mono font-bold text-sm text-cyan-400 tabular-nums">0 m²</div>
+      </div>
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-slate-400">Total Mapped</div>
+        <div id="dash-total-distance" class="font-mono font-bold text-sm text-amber-400 tabular-nums">0 m</div>
+      </div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="grid grid-cols-4 gap-1 px-4 py-2 border-b border-slate-800/80 shrink-0">
+      <button data-tab="tracks" class="drawer-tab py-2 rounded-xl text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">Tracks</button>
+      <button data-tab="territories" class="drawer-tab py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white">Territories</button>
+      <button data-tab="replay" class="drawer-tab py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white">Replay</button>
+      <button data-tab="settings" class="drawer-tab py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white">Settings</button>
+    </div>
+
+    <!-- Tab Content Container -->
+    <div class="flex-1 overflow-y-auto thin-scroll p-4 space-y-3">
+      <!-- TRACKS TAB -->
+      <div id="tab-tracks" class="tab-panel space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold text-slate-300">Recorded Movements</span>
+          <button id="btn-toggle-all-tracks-drawer" class="text-[11px] font-semibold text-cyan-400 hover:text-cyan-300">Show All on Map</button>
+        </div>
+        <div id="tracks-list" class="space-y-2.5"></div>
+      </div>
+
+      <!-- TERRITORIES TAB -->
+      <div id="tab-territories" class="tab-panel hidden space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold text-slate-300">Mapped Territories</span>
+          <button id="btn-new-territory-pin" class="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[11px] font-semibold hover:bg-amber-500/30">+ Pin New</button>
+        </div>
+        <div id="territories-list" class="space-y-2.5"></div>
+      </div>
+
+      <!-- REPLAY TAB -->
+      <div id="tab-replay" class="tab-panel hidden space-y-4">
+        <div class="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <h3 class="text-sm font-bold text-white">Timeline Movement Replay</h3>
+          <p class="text-xs text-slate-400">Select a recorded track or replay all your movements chronologically to watch your path unfold over time.</p>
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-300 mb-1.5">Select Source</label>
+            <select id="replay-source-select" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-cyan-500">
+              <option value="__all__">All Tracks Chronologically</option>
+            </select>
+          </div>
+          <button id="btn-launch-replay" class="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition active:scale-95">
+            Launch Replay Scrubber on Map
+          </button>
+        </div>
+      </div>
+
+      <!-- SETTINGS & DATA TAB -->
+      <div id="tab-settings" class="tab-panel hidden space-y-4">
+        <!-- GPS Jitter Filter Settings -->
+        <div class="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <h3 class="text-sm font-bold text-white">GPS Signal & Jitter Filtering</h3>
+          <div>
+            <div class="flex justify-between text-xs mb-1">
+              <span class="text-slate-300">Max Accuracy Threshold</span>
+              <span id="setting-max-acc-val" class="font-mono text-emerald-400">35 m</span>
+            </div>
+            <input id="setting-max-acc" type="range" min="10" max="100" step="5" value="35" class="w-full" />
+            <p class="text-[10px] text-slate-500 mt-0.5">Ignores noisy GPS fixes less accurate than this threshold.</p>
+          </div>
+          <div>
+            <div class="flex justify-between text-xs mb-1">
+              <span class="text-slate-300">Min Distance Step</span>
+              <span id="setting-min-step-val" class="font-mono text-emerald-400">3 m</span>
+            </div>
+            <input id="setting-min-step" type="range" min="1" max="20" step="1" value="3" class="w-full" />
+            <p class="text-[10px] text-slate-500 mt-0.5">Prevents stationary GPS drift from adding false distance.</p>
+          </div>
+        </div>
+
+        <!-- Data Portability -->
+        <div class="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+          <h3 class="text-sm font-bold text-white">Data Portability</h3>
+          <p class="text-xs text-slate-400">Export your tracks and territories or import a GeoJSON backup.</p>
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button id="btn-export-geojson" class="py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-semibold transition">Export GeoJSON</button>
+            <button id="btn-export-gpx" class="py-2.5 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 text-xs font-semibold transition">Export GPX</button>
+          </div>
+          <label class="block w-full text-center py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold cursor-pointer transition">
+            Import GeoJSON File
+            <input id="input-import-geojson" type="file" accept=".geojson,.json,application/geo+json,application/json" class="hidden" />
+          </label>
+        </div>
+
+        <!-- Danger Zone -->
+        <div class="bg-rose-950/20 border border-rose-500/20 rounded-2xl p-4">
+          <button id="btn-clear-all" class="w-full py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-semibold transition">
+            Reset All Saved Data
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       MODALS (Save Track / Create Territory / GPS Error)
+  ========================================================== -->
+  <!-- Save / Convert Territory Modal -->
+  <div id="modal-territory" class="hidden fixed inset-0 z-[900] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="glass rounded-3xl w-full max-w-md p-5 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 id="modal-territory-title" class="text-base font-bold text-white">Save Territory</h3>
+        <button id="btn-close-territory-modal" class="w-7 h-7 rounded-lg bg-slate-800 text-slate-300 flex items-center justify-center text-xs">✕</button>
+      </div>
+
+      <div class="space-y-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Territory Name</label>
+          <input id="territory-name-input" type="text" placeholder="e.g., North Ridge Loop" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500" />
+        </div>
+
+        <div id="territory-shape-options" class="hidden">
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Boundary Shape</label>
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" data-shape="exact" class="shape-opt-btn py-2 rounded-xl text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Exact Path Loop</button>
+            <button type="button" data-shape="hull" class="shape-opt-btn py-2 rounded-xl text-xs font-semibold bg-slate-900 text-slate-400 border border-slate-700">Convex Hull</button>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1.5">Color Swatch</label>
+          <div id="color-swatches" class="flex items-center gap-2 flex-wrap"></div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Category / Notes</label>
+          <input id="territory-notes-input" type="text" placeholder="e.g., Running zone, Neighborhood patrol..." class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 bg-slate-900/70 rounded-xl p-2.5 border border-slate-800">
+          <div>
+            <div class="text-[10px] text-slate-400 uppercase">Est. Perimeter</div>
+            <div id="modal-preview-perimeter" class="font-mono text-xs font-bold text-amber-400 tabular-nums">0 m</div>
+          </div>
+          <div>
+            <div class="text-[10px] text-slate-400 uppercase">Est. Area</div>
+            <div id="modal-preview-area" class="font-mono text-xs font-bold text-emerald-400 tabular-nums">0 m²</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 pt-1">
+        <button id="btn-territory-skip" class="hidden flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold">Save Track Only</button>
+        <button id="btn-territory-save" class="flex-1 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold">Save Territory</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GPS Permission / Error Guidance Modal -->
+  <div id="modal-gps-error" class="hidden fixed inset-0 z-[900] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="glass rounded-3xl w-full max-w-md p-5 shadow-2xl space-y-4 border-amber-500/30">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-2xl bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+        </div>
+        <div>
+          <h3 class="text-sm font-bold text-white">GPS Signal Unavailable</h3>
+          <p id="gps-error-detail" class="text-xs text-slate-400">Location permission was denied or unavailable.</p>
+        </div>
+      </div>
+      <ul class="text-xs text-slate-300 space-y-1.5 bg-slate-900/70 rounded-xl p-3 border border-slate-800 list-disc list-inside">
+        <li>Ensure this page is opened over <strong>HTTPS</strong> (required by mobile browsers for GPS).</li>
+        <li>Enable <strong>Location Services</strong> and allow browser location permission in your phone settings.</li>
+        <li>Want to test indoors or on desktop? Use <strong>Demo Simulation Mode</strong> below!</li>
+      </ul>
+      <div class="flex items-center gap-2">
+        <button id="btn-gps-error-close" class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold">Dismiss</button>
+        <button id="btn-gps-error-sim" class="flex-1 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold">Start Demo Sim</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Toast Notification Container -->
+  <div id="toast-container" class="fixed top-32 left-1/2 -translate-x-1/2 z-[950] flex flex-col gap-2 pointer-events-none w-max max-w-[90vw]"></div>
+
+  <!-- Leaflet 1.9.4 JS -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+
+  <script>
+    /* =========================================================================
+       TERRATRACE — GPS MOVEMENT & TERRITORY MAPPER
+       Single-file mobile-first application
+    ========================================================================= */
+
+    (function () {
+      'use strict';
+
+      // ---------- CONSTANTS & PALETTE ----------
+      const STORAGE_KEY = 'terratrace_v1_data';
+      const EARTH_RADIUS = 6371008.8; // meters
+      const TERRITORY_COLORS = [
+        '#10b981', // Emerald
+        '#06b6d4', // Cyan
+        '#f59e0b', // Amber
+        '#ec4899', // Pink
+        '#8b5cf6', // Violet
+        '#ef4444', // Rose
+        '#3b82f6', // Blue
+        '#84cc16', // Lime
+      ];
+
+      const MAP_STYLES = [
+        {
+          id: 'dark',
+          label: 'Dark',
+          url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+          attr: '&copy; OpenStreetMap &copy; CARTO',
+        },
+        {
+          id: 'street',
+          label: 'Street',
+          url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+          attr: '&copy; OpenStreetMap contributors',
+        },
+        {
+          id: 'light',
+          label: 'Light',
+          url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+          attr: '&copy; OpenStreetMap &copy; CARTO',
+        },
+        {
+          id: 'sketch',
+          label: 'Sketch',
+          url: null, // Pure blueprint grid mode
+          attr: 'Pure Sketch Grid',
+        },
+      ];
+
+      // ---------- APPLICATION STATE ----------
+      const state = {
+        tracks: [],
+        territories: [],
+        settings: {
+          units: 'metric', // 'metric' | 'imperial'
+          maxAccuracy: 35,
+          minStep: 3,
+          mapStyleIndex: 0,
+        },
+        // Live Tracking
+        isRecording: false,
+        isPaused: false,
+        isSimulating: false,
+        watchId: null,
+        simTimer: null,
+        durationTimer: null,
+        wakeLock: null,
+        wakeLockEnabled: false,
+        followGPS: true,
+        showAllTracks: false,
+        lastPosition: null, // { lat, lng, accuracy, speed, timestamp }
+
+        // Active Track Session
+        activeTrack: null, // { id, name, startTime, elapsedMs, lastTick, distance, points: [{lat,lng,t,acc,spd}] }
+
+        // Pin Mode
+        pinMode: false,
+        pinPoints: [],
+
+        // Replay Mode
+        replay: {
+          active: false,
+          playing: false,
+          points: [], // [{lat, lng, t, cumDist, spd}]
+          index: 0,
+          speed: 5,
+          timer: null,
+          title: '',
+        },
+
+        // Modal context
+        modalContext: null, // { mode: 'track-finish' | 'track-convert' | 'pin', points: [[lat,lng]], trackId?: string }
+        modalShape: 'exact',
+        modalColor: TERRITORY_COLORS[0],
+      };
+
+      // ---------- MAP & LAYER REFERENCES ----------
+      let map;
+      let currentTileLayer = null;
+      let userMarker = null;
+      let accuracyCircle = null;
+      let activePolyline = null;
+      let allTracksLayerGroup = null;
+      let territoriesLayerGroup = null;
+      let pinLayerGroup = null;
+      let replayLayerGroup = null;
+      let replayMarker = null;
+      let replayTrail = null;
+
+      // ---------- DOM HELPERS ----------
+      const $ = (id) => document.getElementById(id);
+
+      function showToast(msg, type = 'info') {
+        const colors = {
+          info: 'border-cyan-500/40 text-cyan-200',
+          success: 'border-emerald-500/40 text-emerald-200',
+          warn: 'border-amber-500/40 text-amber-200',
+          error: 'border-rose-500/40 text-rose-200',
+        };
+        const el = document.createElement('div');
+        el.className = `glass px-3.5 py-2 rounded-xl text-xs font-medium shadow-xl border ${colors[type] || colors.info} transition-all duration-300 opacity-0 translate-y-2`;
+        el.textContent = msg;
+        $('toast-container').appendChild(el);
+        requestAnimationFrame(() => {
+          el.classList.remove('opacity-0', 'translate-y-2');
+        });
+        setTimeout(() => {
+          el.classList.add('opacity-0', '-translate-y-2');
+          setTimeout(() => el.remove(), 300);
+        }, 2800);
+      }
+
+      // ---------- GEODESIC MATH HELPERS ----------
+      function toRad(deg) {
+        return (deg * Math.PI) / 180;
+      }
+
+      /** Haversine distance in meters between two lat/lng points */
+      function haversineMeters(lat1, lng1, lat2, lng2) {
+        const dLat = toRad(lat2 - lat1);
+        const dLng = toRad(lng2 - lng1);
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+        return 2 * EARTH_RADIUS * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      }
+
+      /** Total perimeter of a closed polygon in meters */
+      function polygonPerimeterMeters(latlngs) {
+        if (!latlngs || latlngs.length < 2) return 0;
+        let total = 0;
+        for (let i = 0; i < latlngs.length; i++) {
+          const a = latlngs[i];
+          const b = latlngs[(i + 1) % latlngs.length];
+          total += haversineMeters(a[0], a[1], b[0], b[1]);
+        }
+        return total;
+      }
+
+      /** Spherical excess geodesic polygon area in square meters */
+      function geodesicAreaSqMeters(latlngs) {
+        if (!latlngs || latlngs.length < 3) return 0;
+        let sum = 0;
+        const n = latlngs.length;
+        for (let i = 0; i < n; i++) {
+          const p1 = latlngs[i];
+          const p2 = latlngs[(i + 1) % n];
+          const lat1 = toRad(p1[0]);
+          const lng1 = toRad(p1[1]);
+          const lat2 = toRad(p2[0]);
+          const lng2 = toRad(p2[1]);
+          sum += (lng2 - lng1) * (2 + Math.sin(lat1) + Math.sin(lat2));
+        }
+        return Math.abs((sum * EARTH_RADIUS * EARTH_RADIUS) / 2);
+      }
+
+      /** Andrew's Monotone Chain Convex Hull for [[lat, lng], ...] */
+      function computeConvexHull(points) {
+        if (points.length <= 3) return points.slice();
+        const pts = points
+          .map((p) => [p[0], p[1]])
+          .sort((a, b) => (a[1] === b[1] ? a[0] - b[0] : a[1] - b[1]));
+
+        const cross = (o, a, b) => (a[1] - o[1]) * (b[0] - o[0]) - (a[0] - o[0]) * (b[1] - o[1]);
+
+        const lower = [];
+        for (const p of pts) {
+          while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+            lower.pop();
+          }
+          lower.push(p);
+        }
+        const upper = [];
+        for (let i = pts.length - 1; i >= 0; i--) {
+          const p = pts[i];
+          while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+            upper.pop();
+          }
+          upper.push(p);
+        }
+        lower.pop();
+        upper.pop();
+        return lower.concat(upper);
+      }
+
+      /** Ray-casting Point-in-Polygon check */
+      function pointInPolygon(lat, lng, polygon) {
+        let inside = false;
+        for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+          const xi = polygon[i][0], yi = polygon[i][1];
+          const xj = polygon[j][0], yj = polygon[j][1];
+          const intersect =
+            yi > lng !== yj > lng && lat < ((xj - xi) * (lng - yi)) / (yj - yi + 1e-12) + xi;
+          if (intersect) inside = !inside;
+        }
+        return inside;
+      }
+
+      // ---------- UNIT FORMATTING ----------
+      function formatDistance(meters) {
+        if (state.settings.units === 'imperial') {
+          const feet = meters * 3.28084;
+          if (feet < 1000) return `${Math.round(feet)} ft`;
+          return `${(meters / 1609.344).toFixed(2)} mi`;
+        }
+        if (meters < 1000) return `${Math.round(meters)} m`;
+        return `${(meters / 1000).toFixed(2)} km`;
+      }
+
+      function formatArea(sqMeters) {
+        if (state.settings.units === 'imperial') {
+          const acres = sqMeters / 4046.8564224;
+          if (acres < 640) return `${acres.toFixed(2)} ac`;
+          return `${(acres / 640).toFixed(2)} mi²`;
+        }
+        if (sqMeters < 10000) return `${Math.round(sqMeters).toLocaleString()} m²`;
+        if (sqMeters < 1000000) return `${(sqMeters / 10000).toFixed(2)} ha`;
+        return `${(sqMeters / 1000000).toFixed(2)} km²`;
+      }
+
+      function formatSpeed(mps) {
+        const val = Math.max(0, mps || 0);
+        if (state.settings.units === 'imperial') {
+          return `${(val * 2.23694).toFixed(1)} mph`;
+        }
+        return `${(val * 3.6).toFixed(1)} km/h`;
+      }
+
+      function formatDuration(ms) {
+        const totalSec = Math.floor(ms / 1000);
+        const hrs = Math.floor(totalSec / 3600);
+        const mins = Math.floor((totalSec % 3600) / 60);
+        const secs = totalSec % 60;
+        const pad = (n) => String(n).padStart(2, '0');
+        return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+      }
+
+      // ---------- PERSISTENCE ----------
+      function loadData() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.tracks)) state.tracks = parsed.tracks;
+          if (Array.isArray(parsed.territories)) state.territories = parsed.territories;
+          if (parsed.settings) Object.assign(state.settings, parsed.settings);
+        } catch (err) {
+          console.error('Failed to load saved data:', err);
+        }
+      }
+
+      function saveData() {
+        try {
+          localStorage.setItem(
+            STORAGE_KEY,
+            JSON.stringify({
+              tracks: state.tracks,
+              territories: state.territories,
+              settings: state.settings,
+            })
+          );
+        } catch (err) {
+          console.error('Failed to persist data:', err);
+          showToast('Storage quota reached. Consider exporting data.', 'warn');
+        }
+      }
+
+      // ---------- MAP INITIALIZATION ----------
+      function initMap() {
+        // Default center (Boston, UK / neutral fallback until GPS fix arrives)
+        map = L.map('map', {
+          center: [52.9789, -0.0266],
+          zoom: 15,
+          zoomControl: false,
+          attributionControl: true,
+        });
+
+        applyMapStyle(state.settings.mapStyleIndex);
+
+        allTracksLayerGroup = L.layerGroup().addTo(map);
+        territoriesLayerGroup = L.layerGroup().addTo(map);
+        pinLayerGroup = L.layerGroup().addTo(map);
+        replayLayerGroup = L.layerGroup().addTo(map);
+
+        activePolyline = L.polyline([], {
+          color: '#10b981',
+          weight: 5,
+          opacity: 0.95,
+          lineCap: 'round',
+          lineJoin: 'round',
+        }).addTo(map);
+
+        // Disable follow lock when user manually drags map
+        map.on('dragstart', () => {
+          if (state.followGPS) {
+            state.followGPS = false;
+            updateFollowButtonUI();
+          }
+        });
+
+        // Map click handler for Pin Mode
+        map.on('click', (e) => {
+          if (!state.pinMode) return;
+          addPinPoint(e.latlng.lat, e.latlng.lng);
+        });
+
+        // Request an initial passive GPS fix to center the map if permitted
+        if (navigator.geolocation) {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              handlePositionUpdate(
+                pos.coords.latitude,
+                pos.coords.longitude,
+                pos.coords.accuracy,
+                pos.coords.speed || 0,
+                pos.timestamp,
+                false
+              );
+              map.setView([pos.coords.latitude, pos.coords.longitude], 16);
+            },
+            () => {
+              // Silent on initial load; user will get full guidance when they tap Start GPS
+            },
+            { enableHighAccuracy: true, timeout: 8000 }
+          );
+        }
+      }
+
+      function applyMapStyle(index) {
+        const style = MAP_STYLES[index] || MAP_STYLES[0];
+        state.settings.mapStyleIndex = index;
+        if (currentTileLayer) {
+          map.removeLayer(currentTileLayer);
+          currentTileLayer = null;
+        }
+        const mapEl = $('map');
+        if (style.url) {
+          mapEl.classList.remove('sketch-mode');
+          currentTileLayer = L.tileLayer(style.url, {
+            attribution: style.attr,
+            maxZoom: 20,
+          }).addTo(map);
+        } else {
+          mapEl.classList.add('sketch-mode');
+        }
+        $('map-style-label').textContent = style.label;
+        saveData();
+      }
+
+      // ---------- USER GPS MARKER & TERRITORY CHECK ----------
+      function updateUserMarker(lat, lng, accuracy) {
+        if (!userMarker) {
+          const icon = L.divIcon({
+            className: 'custom-gps-icon',
+            html: `
+              <div class="relative w-5 h-5 flex items-center justify-center">
+                <div class="gps-pulse-ring absolute inset-0 rounded-full bg-emerald-400/50"></div>
+                <div class="w-3.5 h-3.5 rounded-full bg-emerald-400 border-2 border-white shadow-lg"></div>
+              </div>
+            `,
+            iconSize: [20, 20],
+            iconAnchor: [10, 10],
+          });
+          userMarker = L.marker([lat, lng], { icon, zIndexOffset: 1000 }).addTo(map);
+          accuracyCircle = L.circle([lat, lng], {
+            radius: Math.min(accuracy || 10, 150),
+            color: '#10b981',
+            weight: 1,
+            fillColor: '#10b981',
+            fillOpacity: 0.1,
+          }).addTo(map);
+        } else {
+          userMarker.setLatLng([lat, lng]);
+          accuracyCircle.setLatLng([lat, lng]);
+          accuracyCircle.setRadius(Math.min(accuracy || 10, 150));
+        }
+
+        if (state.followGPS) {
+          map.panTo([lat, lng], { animate: true, duration: 0.4 });
+        }
+
+        // Check if user is inside any mapped territory
+        checkCurrentTerritory(lat, lng);
+      }
+
+      function checkCurrentTerritory(lat, lng) {
+        const banner = $('current-territory-banner');
+        const found = state.territories.find(
+          (t) => t.visible !== false && t.points.length >= 3 && pointInPolygon(lat, lng, t.points)
+        );
+        if (found) {
+          $('current-territory-dot').style.backgroundColor = found.color;
+          $('current-territory-name').textContent = found.name;
+          $('current-territory-area').textContent = formatArea(found.area);
+          banner.classList.remove('hidden');
+        } else {
+          banner.classList.add('hidden');
+        }
+      }
+
+      // ---------- CORE POSITION HANDLER (LIVE & SIMULATED) ----------
+      function handlePositionUpdate(lat, lng, accuracy, speed, timestamp, isTrackable = true) {
+        state.lastPosition = { lat, lng, accuracy, speed, timestamp };
+
+        // Update HUD coordinates & accuracy
+        $('coords-readout').textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        const accVal = Math.round(accuracy || 0);
+        $('gps-accuracy-val').textContent = `±${accVal}m`;
+        $('gps-accuracy-val').className =
+          accVal <= 15
+            ? 'text-emerald-400'
+            : accVal <= state.settings.maxAccuracy
+            ? 'text-amber-400'
+            : 'text-rose-400';
+
+        updateUserMarker(lat, lng, accuracy);
+
+        if (!isTrackable || !state.isRecording || state.isPaused || !state.activeTrack) return;
+
+        // Smart GPS Jitter Filter (bypassed during Demo Simulation)
+        if (!state.isSimulating && accuracy > state.settings.maxAccuracy) {
+          return;
+        }
+
+        const pts = state.activeTrack.points;
+        if (pts.length > 0) {
+          const prev = pts[pts.length - 1];
+          const stepDist = haversineMeters(prev.lat, prev.lng, lat, lng);
+          if (!state.isSimulating && stepDist < state.settings.minStep) {
+            return;
+          }
+          state.activeTrack.distance += stepDist;
+          // Calculate instantaneous speed if device didn't supply one
+          const dtSec = Math.max(0.5, (timestamp - prev.t) / 1000);
+          if (!speed || speed <= 0) {
+            speed = stepDist / dtSec;
+          }
+        }
+
+        pts.push({ lat, lng, t: timestamp, acc: accVal, spd: speed || 0 });
+        activePolyline.addLatLng([lat, lng]);
+        updateLiveHUD(speed || 0);
+      }
+
+      function updateLiveHUD(currentSpeedMps = 0) {
+        const activeDist = state.activeTrack ? state.activeTrack.distance : 0;
+        const activeMs = state.activeTrack ? state.activeTrack.elapsedMs : 0;
+        const allTimeDist =
+          state.tracks.reduce((sum, tr) => sum + (tr.distance || 0), 0) + activeDist;
+
+        $('hud-distance').textContent = formatDistance(activeDist);
+        $('hud-duration').textContent = formatDuration(activeMs);
+        $('hud-speed').textContent = formatSpeed(currentSpeedMps);
+        $('hud-alltime').textContent = formatDistance(allTimeDist);
+      }
+
+      // ---------- RECORDING LIFECYCLE ----------
+      function startRecording(isSimulation = false) {
+        if (state.replay.active) stopReplay();
+
+        if (!state.isRecording) {
+          state.activeTrack = {
+            id: 'trk_' + Date.now(),
+            name: `${isSimulation ? 'Simulated' : 'Track'} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+            startTime: Date.now(),
+            elapsedMs: 0,
+            lastTick: Date.now(),
+            distance: 0,
+            points: [],
+            color: TERRITORY_COLORS[state.tracks.length % TERRITORY_COLORS.length],
+          };
+          activePolyline.setLatLngs([]);
+          activePolyline.setStyle({ color: isSimulation ? '#06b6d4' : '#10b981' });
+        }
+
+        state.isRecording = true;
+        state.isPaused = false;
+        state.isSimulating = isSimulation;
+        state.activeTrack.lastTick = Date.now();
+
+        if (isSimulation) {
+          startDemoSimulationLoop();
+        } else {
+          startLiveGeolocation();
+        }
+
+        clearInterval(state.durationTimer);
+        state.durationTimer = setInterval(() => {
+          if (state.isRecording && !state.isPaused && state.activeTrack) {
+            const now = Date.now();
+            state.activeTrack.elapsedMs += now - state.activeTrack.lastTick;
+            state.activeTrack.lastTick = now;
+            $('hud-duration').textContent = formatDuration(state.activeTrack.elapsedMs);
+          }
+        }, 1000);
+
+        if (state.wakeLockEnabled) requestWakeLock();
+        updateRecordingUI();
+      }
+
+      function pauseRecording() {
+        state.isPaused = true;
+        if (state.simTimer) {
+          clearInterval(state.simTimer);
+          state.simTimer = null;
+        }
+        updateRecordingUI();
+        showToast('Recording paused', 'warn');
+      }
+
+      function resumeRecording() {
+        state.isPaused = false;
+        if (state.activeTrack) state.activeTrack.lastTick = Date.now();
+        if (state.isSimulating) startDemoSimulationLoop();
+        updateRecordingUI();
+        showToast('Recording resumed', 'success');
+      }
+
+      function stopRecording() {
+        if (state.watchId !== null) {
+          navigator.geolocation.clearWatch(state.watchId);
+          state.watchId = null;
+        }
+        if (state.simTimer) {
+          clearInterval(state.simTimer);
+          state.simTimer = null;
+        }
+        clearInterval(state.durationTimer);
+        releaseWakeLock();
+
+        const finishedTrack = state.activeTrack;
+        state.isRecording = false;
+        state.isPaused = false;
+        state.isSimulating = false;
+        state.activeTrack = null;
+        activePolyline.setLatLngs([]);
+        updateRecordingUI();
+
+        if (!finishedTrack || finishedTrack.points.length < 2) {
+          showToast('Track too short to save.', 'warn');
+          updateLiveHUD(0);
+          return;
+        }
+
+        // Save track immediately
+        state.tracks.unshift(finishedTrack);
+        saveData();
+        renderAll();
+        updateLiveHUD(0);
+
+        // Offer to convert track into a Territory if >= 3 points
+        if (finishedTrack.points.length >= 3) {
+          openTerritoryModal({
+            mode: 'track-finish',
+            points: finishedTrack.points.map((p) => [p.lat, p.lng]),
+            trackId: finishedTrack.id,
+            defaultName: finishedTrack.name.replace('Track', 'Territory'),
+          });
+        } else {
+          showToast('Track saved to history!', 'success');
+        }
+      }
+
+      function startLiveGeolocation() {
+        if (!navigator.geolocation) {
+          showGpsError('Your browser does not support Geolocation.');
+          return;
+        }
+        if (state.watchId !== null) navigator.geolocation.clearWatch(state.watchId);
+
+        state.watchId = navigator.geolocation.watchPosition(
+          (pos) => {
+            handlePositionUpdate(
+              pos.coords.latitude,
+              pos.coords.longitude,
+              pos.coords.accuracy,
+              pos.coords.speed || 0,
+              pos.timestamp,
+              true
+            );
+          },
+          (err) => {
+            const msgs = {
+              1: 'Location permission denied by user or browser.',
+              2: 'GPS position unavailable. Try moving outdoors.',
+              3: 'GPS signal timed out.',
+            };
+            showGpsError(msgs[err.code] || err.message);
+            pauseRecording();
+          },
+          {
+            enableHighAccuracy: true,
+            maximumAge: 1000,
+            timeout: 15000,
+          }
+        );
+      }
+
+      // ---------- DEMO WALK SIMULATOR ----------
+      function startDemoSimulationLoop() {
+        if (state.simTimer) clearInterval(state.simTimer);
+        const center = state.lastPosition
+          ? { lat: state.lastPosition.lat, lng: state.lastPosition.lng }
+          : map.getCenter();
+
+        // Organic closed-loop walk around current map center
+        let angle = state.activeTrack && state.activeTrack.points.length > 0
+          ? state.activeTrack.points.length * 0.22
+          : 0;
+        const baseRadiusLat = 0.0014; // ~155m
+        const baseRadiusLng = 0.0021;
+
+        showToast('Simulation Mode active — walking synthetic loop', 'info');
+
+        state.simTimer = setInterval(() => {
+          if (!state.isRecording || state.isPaused) return;
+          angle += 0.22;
+          // Slight organic wobble so it looks like a real street/park walk
+          const wobble = 1 + 0.18 * Math.sin(angle * 3) + 0.08 * Math.cos(angle * 2);
+          const lat = center.lat + Math.sin(angle) * baseRadiusLat * wobble;
+          const lng = center.lng + Math.cos(angle) * baseRadiusLng * wobble;
+          const fakeSpeed = 1.6 + Math.random() * 0.6; // ~6 km/h brisk walk
+          handlePositionUpdate(lat, lng, 5 + Math.random() * 4, fakeSpeed, Date.now(), true);
+        }, 700);
+      }
+
+      function showGpsError(detail) {
+        $('gps-error-detail').textContent = detail;
+        $('modal-gps-error').classList.remove('hidden');
+      }
+
+      function updateRecordingUI() {
+        const badge = $('status-badge');
+        const dot = $('status-dot');
+        const text = $('status-text');
+        const recBtn = $('btn-record');
+        const recLabel = $('btn-record-label');
+        const stopBtn = $('btn-stop');
+
+        if (!state.isRecording) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700';
+          dot.className = 'w-1.5 h-1.5 rounded-full bg-slate-400';
+          text.textContent = 'Standby';
+          recLabel.textContent = 'Start GPS';
+          recBtn.className = 'flex-1 h-12 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 transition active:scale-95';
+          stopBtn.classList.add('hidden');
+          stopBtn.classList.remove('flex');
+        } else if (state.isPaused) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/40';
+          dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400';
+          text.textContent = 'Paused';
+          recLabel.textContent = 'Resume';
+          recBtn.className = 'flex-1 h-12 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg transition active:scale-95';
+          stopBtn.classList.remove('hidden');
+          stopBtn.classList.add('flex');
+        } else {
+          const isSim = state.isSimulating;
+          badge.className = `inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider ${isSim ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'} border`;
+          dot.className = `w-1.5 h-1.5 rounded-full ${isSim ? 'bg-cyan-400' : 'bg-emerald-400'} animate-pulse`;
+          text.textContent = isSim ? 'Simulating' : 'Live GPS';
+          recLabel.textContent = 'Pause';
+          recBtn.className = 'flex-1 h-12 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-sm flex items-center justify-center gap-2 transition active:scale-95';
+          stopBtn.classList.remove('hidden');
+          stopBtn.classList.add('flex');
+        }
+      }
+
+      // ---------- SCREEN WAKE LOCK ----------
+      async function requestWakeLock() {
+        if (!('wakeLock' in navigator)) return;
+        try {
+          state.wakeLock = await navigator.wakeLock.request('screen');
+          state.wakeLock.addEventListener('release', () => {
+            state.wakeLock = null;
+          });
+        } catch (err) {
+          console.warn('Wake lock failed:', err);
+        }
+      }
+
+      function releaseWakeLock() {
+        if (state.wakeLock) {
+          state.wakeLock.release().catch(() => {});
+          state.wakeLock = null;
+        }
+      }
+
+      // ---------- GPS BOUNDARY PIN MODE ----------
+      function togglePinMode(forceState) {
+        state.pinMode = typeof forceState === 'boolean' ? forceState : !state.pinMode;
+        state.pinPoints = [];
+        pinLayerGroup.clearLayers();
+        $('pin-count').textContent = '0';
+        $('btn-pin-finish').disabled = true;
+
+        if (state.pinMode) {
+          $('pin-mode-banner').classList.remove('hidden');
+          showToast('Pin Mode: Tap map or "Drop Pin" at corners', 'info');
+        } else {
+          $('pin-mode-banner').classList.add('hidden');
+        }
+      }
+
+      function addPinPoint(lat, lng) {
+        state.pinPoints.push([lat, lng]);
+        renderPinPreview();
+      }
+
+      function renderPinPreview() {
+        pinLayerGroup.clearLayers();
+        $('pin-count').textContent = state.pinPoints.length;
+        $('btn-pin-finish').disabled = state.pinPoints.length < 3;
+
+        state.pinPoints.forEach((pt, idx) => {
+          L.circleMarker(pt, {
+            radius: 6,
+            color: '#f59e0b',
+            fillColor: '#fef3c7',
+            fillOpacity: 1,
+            weight: 2,
+          })
+            .bindTooltip(`#${idx + 1}`, { permanent: false, direction: 'top' })
+            .addTo(pinLayerGroup);
+        });
+
+        if (state.pinPoints.length >= 2) {
+          L.polygon(state.pinPoints, {
+            color: '#f59e0b',
+            weight: 2,
+            dashArray: '6 6',
+            fillColor: '#f59e0b',
+            fillOpacity: 0.15,
+          }).addTo(pinLayerGroup);
+        }
+      }
+
+      // ---------- TERRITORY MODAL & CREATION ----------
+      function openTerritoryModal(context) {
+        state.modalContext = context;
+        state.modalShape = 'exact';
+        state.modalColor = TERRITORY_COLORS[state.territories.length % TERRITORY_COLORS.length];
+
+        $('modal-territory-title').textContent =
+          context.mode === 'track-finish' ? 'Convert Track to Territory?' : 'Save Territory';
+        $('territory-name-input').value = context.defaultName || `Territory ${state.territories.length + 1}`;
+        $('territory-notes-input').value = '';
+
+        // Show Exact vs Convex Hull toggle for track conversions
+        const showShape = context.mode === 'track-finish' || context.mode === 'track-convert';
+        $('territory-shape-options').classList.toggle('hidden', !showShape);
+        $('btn-territory-skip').classList.toggle('hidden', context.mode !== 'track-finish');
+
+        renderColorSwatches();
+        updateModalPreviewMetrics();
+        $('modal-territory').classList.remove('hidden');
+      }
+
+      function renderColorSwatches() {
+        const container = $('color-swatches');
+        container.innerHTML = '';
+        TERRITORY_COLORS.forEach((hex) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `w-7 h-7 rounded-full border-2 transition ${
+            state.modalColor === hex ? 'border-white scale-110' : 'border-transparent opacity-75 hover:opacity-100'
+          }`;
+          btn.style.backgroundColor = hex;
+          btn.onclick = () => {
+            state.modalColor = hex;
+            renderColorSwatches();
+          };
+          container.appendChild(btn);
+        });
+      }
+
+      function getModalPolygonPoints() {
+        if (!state.modalContext) return [];
+        const raw = state.modalContext.points;
+        return state.modalShape === 'hull' ? computeConvexHull(raw) : raw;
+      }
+
+      function updateModalPreviewMetrics() {
+        const pts = getModalPolygonPoints();
+        $('modal-preview-perimeter').textContent = formatDistance(polygonPerimeterMeters(pts));
+        $('modal-preview-area').textContent = formatArea(geodesicAreaSqMeters(pts));
+      }
+
+      function saveTerritoryFromModal() {
+        const pts = getModalPolygonPoints();
+        if (pts.length < 3) {
+          showToast('Need at least 3 points to form a territory.', 'warn');
+          return;
+        }
+        const name = $('territory-name-input').value.trim() || `Territory ${state.territories.length + 1}`;
+        const notes = $('territory-notes-input').value.trim();
+
+        const territory = {
+          id: 'ter_' + Date.now(),
+          name,
+          notes,
+          color: state.modalColor,
+          points: pts,
+          perimeter: polygonPerimeterMeters(pts),
+          area: geodesicAreaSqMeters(pts),
+          visible: true,
+          createdAt: Date.now(),
+        };
+
+        state.territories.unshift(territory);
+        saveData();
+        $('modal-territory').classList.add('hidden');
+        if (state.pinMode) togglePinMode(false);
+        renderAll();
+        zoomToLatLngs(pts);
+        showToast(`Territory "${name}" claimed!`, 'success');
+      }
+
+      // ---------- RENDERING MAP LAYERS & DRAWER LISTS ----------
+      function renderAll() {
+        renderTerritoriesOnMap();
+        renderAllTracksOnMap();
+        renderTracksList();
+        renderTerritoriesList();
+        renderReplayOptions();
+        renderDashboardTotals();
+        updateLiveHUD(state.lastPosition ? state.lastPosition.speed : 0);
+      }
+
+      function renderTerritoriesOnMap() {
+        territoriesLayerGroup.clearLayers();
+        state.territories.forEach((t) => {
+          if (t.visible === false || t.points.length < 3) return;
+          const poly = L.polygon(t.points, {
+            color: t.color,
+            weight: 2.5,
+            fillColor: t.color,
+            fillOpacity: 0.22,
+          }).addTo(territoriesLayerGroup);
+
+          poly.bindPopup(`
+            <div style="font-family:Inter,sans-serif;min-width:150px;">
+              <div style="font-weight:700;font-size:13px;margin-bottom:2px;">${escapeHtml(t.name)}</div>
+              ${t.notes ? `<div style="font-size:11px;color:#64748b;margin-bottom:4px;">${escapeHtml(t.notes)}</div>` : ''}
+              <div style="font-size:11px;"><strong>Area:</strong> ${formatArea(t.area)}</div>
+              <div style="font-size:11px;"><strong>Perimeter:</strong> ${formatDistance(t.perimeter)}</div>
+            </div>
+          `);
+        });
+      }
+
+      function renderAllTracksOnMap() {
+        allTracksLayerGroup.clearLayers();
+        if (!state.showAllTracks) return;
+        state.tracks.forEach((tr) => {
+          if (!tr.points || tr.points.length < 2) return;
+          L.polyline(
+            tr.points.map((p) => [p.lat, p.lng]),
+            {
+              color: tr.color || '#06b6d4',
+              weight: 3.5,
+              opacity: 0.78,
+            }
+          )
+            .bindTooltip(`${tr.name} (${formatDistance(tr.distance)})`)
+            .addTo(allTracksLayerGroup);
+        });
+      }
+
+      function renderDashboardTotals() {
+        const totalTerr = state.territories.length;
+        const totalArea = state.territories.reduce((s, t) => s + (t.area || 0), 0);
+        const totalDist = state.tracks.reduce((s, tr) => s + (tr.distance || 0), 0);
+        $('dash-total-territories').textContent = totalTerr;
+        $('dash-total-area').textContent = formatArea(totalArea);
+        $('dash-total-distance').textContent = formatDistance(totalDist);
+      }
+
+      function renderTracksList() {
+        const container = $('tracks-list');
+        if (state.tracks.length === 0) {
+          container.innerHTML = `<div class="text-center py-8 text-xs text-slate-500">No recorded movements yet.<br/>Tap <strong>Start GPS</strong> or <strong>Demo Sim</strong> to begin!</div>`;
+          return;
+        }
+        container.innerHTML = '';
+        state.tracks.forEach((tr) => {
+          const card = document.createElement('div');
+          card.className = 'bg-slate-900/80 border border-slate-800 rounded-2xl p-3 space-y-2';
+          const dateStr = new Date(tr.startTime).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+          card.innerHTML = `
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${tr.color || '#10b981'}"></span>
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-white truncate">${escapeHtml(tr.name)}</div>
+                  <div class="text-[10px] text-slate-400">${dateStr} • ${tr.points.length} pts</div>
+                </div>
+              </div>
+              <div class="text-right font-mono text-xs font-bold text-emerald-400 tabular-nums shrink-0">
+                ${formatDistance(tr.distance)}
+                <div class="text-[10px] text-slate-400 font-normal">${formatDuration(tr.elapsedMs || 0)}</div>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 pt-1 border-t border-slate-800/80">
+              <button class="trk-zoom flex-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200">View</button>
+              <button class="trk-replay flex-1 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-[11px] font-semibold text-cyan-300">Replay</button>
+              <button class="trk-territory flex-1 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-[11px] font-semibold text-emerald-300">Make Area</button>
+              <button class="trk-del px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-[11px] font-semibold text-rose-300">✕</button>
+            </div>
+          `;
+          card.querySelector('.trk-zoom').onclick = () => {
+            if (!state.showAllTracks) {
+              state.showAllTracks = true;
+              renderAllTracksOnMap();
+              updateAllTracksBtnUI();
+            }
+            zoomToLatLngs(tr.points.map((p) => [p.lat, p.lng]));
+            closeDrawer();
+          };
+          card.querySelector('.trk-replay').onclick = () => {
+            closeDrawer();
+            startReplay(tr.id);
+          };
+          card.querySelector('.trk-territory').onclick = () => {
+            if (tr.points.length < 3) {
+              showToast('Track needs at least 3 points.', 'warn');
+              return;
+            }
+            closeDrawer();
+            openTerritoryModal({
+              mode: 'track-convert',
+              points: tr.points.map((p) => [p.lat, p.lng]),
+              trackId: tr.id,
+              defaultName: tr.name + ' Zone',
+            });
+          };
+          card.querySelector('.trk-del').onclick = () => {
+            state.tracks = state.tracks.filter((x) => x.id !== tr.id);
+            saveData();
+            renderAll();
+            showToast('Track deleted', 'info');
+          };
+          container.appendChild(card);
+        });
+      }
+
+      function renderTerritoriesList() {
+        const container = $('territories-list');
+        if (state.territories.length === 0) {
+          container.innerHTML = `<div class="text-center py-8 text-xs text-slate-500">No territories mapped yet.<br/>Convert a recorded track or use <strong>Pin Area</strong>!</div>`;
+          return;
+        }
+        container.innerHTML = '';
+        state.territories.forEach((t) => {
+          const card = document.createElement('div');
+          card.className = 'bg-slate-900/80 border border-slate-800 rounded-2xl p-3 space-y-2';
+          card.innerHTML = `
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-3 h-3 rounded-md shrink-0" style="background:${t.color}"></span>
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-white truncate">${escapeHtml(t.name)}</div>
+                  ${t.notes ? `<div class="text-[10px] text-slate-400 truncate">${escapeHtml(t.notes)}</div>` : ''}
+                </div>
+              </div>
+              <div class="text-right font-mono text-xs font-bold text-cyan-400 tabular-nums shrink-0">
+                ${formatArea(t.area)}
+                <div class="text-[10px] text-amber-400 font-normal">Perim: ${formatDistance(t.perimeter)}</div>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 pt-1 border-t border-slate-800/80">
+              <button class="ter-zoom flex-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200">Zoom</button>
+              <button class="ter-vis flex-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold ${t.visible !== false ? 'text-emerald-300' : 'text-slate-500'}">${t.visible !== false ? 'Visible' : 'Hidden'}</button>
+              <button class="ter-del px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-[11px] font-semibold text-rose-300">✕</button>
+            </div>
+          `;
+          card.querySelector('.ter-zoom').onclick = () => {
+            t.visible = true;
+            renderTerritoriesOnMap();
+            zoomToLatLngs(t.points);
+            closeDrawer();
+          };
+          card.querySelector('.ter-vis').onclick = () => {
+            t.visible = t.visible === false ? true : false;
+            saveData();
+            renderTerritoriesOnMap();
+            renderTerritoriesList();
+          };
+          card.querySelector('.ter-del').onclick = () => {
+            state.territories = state.territories.filter((x) => x.id !== t.id);
+            saveData();
+            renderAll();
+            showToast('Territory removed', 'info');
+          };
+          container.appendChild(card);
+        });
+      }
+
+      // ---------- TIMELINE REPLAY ----------
+      function renderReplayOptions() {
+        const sel = $('replay-source-select');
+        sel.innerHTML = `<option value="__all__">All Tracks Chronologically (${state.tracks.length})</option>`;
+        state.tracks.forEach((tr) => {
+          const opt = document.createElement('option');
+          opt.value = tr.id;
+          opt.textContent = `${tr.name} — ${formatDistance(tr.distance)}`;
+          sel.appendChild(opt);
+        });
+      }
+
+      function startReplay(sourceId) {
+        let rawPoints = [];
+        let title = '';
+
+        if (sourceId === '__all__') {
+          const sorted = [...state.tracks].sort((a, b) => a.startTime - b.startTime);
+          sorted.forEach((tr) => {
+            tr.points.forEach((p) => rawPoints.push({ ...p }));
+          });
+          title = `All Movements (${sorted.length} tracks)`;
+        } else {
+          const tr = state.tracks.find((x) => x.id === sourceId);
+          if (!tr) return;
+          rawPoints = tr.points.map((p) => ({ ...p }));
+          title = tr.name;
+        }
+
+        if (rawPoints.length < 2) {
+          showToast('Not enough points to replay.', 'warn');
+          return;
+        }
+
+        // Precompute cumulative distance
+        let cumDist = 0;
+        const t0 = rawPoints[0].t;
+        const enriched = rawPoints.map((p, idx) => {
+          if (idx > 0) {
+            cumDist += haversineMeters(rawPoints[idx - 1].lat, rawPoints[idx - 1].lng, p.lat, p.lng);
+          }
+          return { ...p, cumDist, elapsed: Math.max(0, p.t - t0) };
+        });
+
+        state.replay.active = true;
+        state.replay.playing = true;
+        state.replay.points = enriched;
+        state.replay.index = 0;
+        state.replay.title = title;
+
+        replayLayerGroup.clearLayers();
+        // Full ghost path
+        L.polyline(
+          enriched.map((p) => [p.lat, p.lng]),
+          { color: '#334155', weight: 3, dashArray: '4 6' }
+        ).addTo(replayLayerGroup);
+
+        replayTrail = L.polyline([], { color: '#06b6d4', weight: 4.5 }).addTo(replayLayerGroup);
+        replayMarker = L.circleMarker([enriched[0].lat, enriched[0].lng], {
+          radius: 8,
+          color: '#ffffff',
+          fillColor: '#06b6d4',
+          fillOpacity: 1,
+          weight: 3,
+        }).addTo(replayLayerGroup);
+
+        zoomToLatLngs(enriched.map((p) => [p.lat, p.lng]));
+
+        $('replay-bar-title').textContent = title;
+        $('replay-scrubber').max = enriched.length - 1;
+        $('replay-scrubber').value = 0;
+        $('floating-replay-bar').classList.remove('hidden');
+
+        updateReplayFrame(0);
+        runReplayLoop();
+      }
+
+      function runReplayLoop() {
+        clearInterval(state.replay.timer);
+        if (!state.replay.playing) return;
+        const intervalMs = Math.max(30, Math.round(450 / state.replay.speed));
+        state.replay.timer = setInterval(() => {
+          if (!state.replay.playing) return;
+          if (state.replay.index >= state.replay.points.length - 1) {
+            state.replay.playing = false;
+            clearInterval(state.replay.timer);
+            updateReplayPlayIcon();
+            return;
+          }
+          state.replay.index++;
+          updateReplayFrame(state.replay.index);
+        }, intervalMs);
+        updateReplayPlayIcon();
+      }
+
+      function updateReplayFrame(idx) {
+        const pts = state.replay.points;
+        const p = pts[idx];
+        if (!p) return;
+        $('replay-scrubber').value = idx;
+        replayMarker.setLatLng([p.lat, p.lng]);
+        replayTrail.setLatLngs(pts.slice(0, idx + 1).map((x) => [x.lat, x.lng]));
+        $('replay-bar-stats').textContent = `${formatDuration(p.elapsed)} • ${formatDistance(p.cumDist)} • ${formatSpeed(p.spd)}`;
+      }
+
+      function updateReplayPlayIcon() {
+        $('replay-play-icon').innerHTML = state.replay.playing
+          ? '<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>'
+          : '<polygon points="6 4 20 12 6 20 6 4"></polygon>';
+      }
+
+      function stopReplay() {
+        clearInterval(state.replay.timer);
+        state.replay.active = false;
+        state.replay.playing = false;
+        replayLayerGroup.clearLayers();
+        $('floating-replay-bar').classList.add('hidden');
+      }
+
+      // ---------- EXPORT & IMPORT (GeoJSON / GPX) ----------
+      function exportGeoJSON() {
+        const features = [];
+        state.tracks.forEach((tr) => {
+          features.push({
+            type: 'Feature',
+            properties: {
+              kind: 'track',
+              name: tr.name,
+              distance: tr.distance,
+              elapsedMs: tr.elapsedMs,
+              startTime: tr.startTime,
+              color: tr.color,
+            },
+            geometry: {
+              type: 'LineString',
+              coordinates: tr.points.map((p) => [p.lng, p.lat]),
+            },
+          });
+        });
+        state.territories.forEach((t) => {
+          const ring = t.points.map((p) => [p[1], p[0]]);
+          if (ring.length > 0) ring.push(ring[0]);
+          features.push({
+            type: 'Feature',
+            properties: {
+              kind: 'territory',
+              name: t.name,
+              notes: t.notes,
+              color: t.color,
+              area: t.area,
+              perimeter: t.perimeter,
+            },
+            geometry: {
+              type: 'Polygon',
+              coordinates: [ring],
+            },
+          });
+        });
+        downloadFile(
+          JSON.stringify({ type: 'FeatureCollection', features }, null, 2),
+          `terratrace-export-${Date.now()}.geojson`,
+          'application/geo+json'
+        );
+        showToast('Exported GeoJSON!', 'success');
+      }
+
+      function exportGPX() {
+        const trksXml = state.tracks
+          .map(
+            (tr) => `  <trk>
+    <name>${escapeXml(tr.name)}</name>
+    <trkseg>
+${tr.points
+  .map(
+    (p) =>
+      `      <trkpt lat="${p.lat}" lon="${p.lng}"><time>${new Date(p.t).toISOString()}</time></trkpt>`
+  )
+  .join('\n')}
+    </trkseg>
+  </trk>`
+          )
+          .join('\n');
+
+        const gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TerraTrace" xmlns="http://www.topografix.com/GPX/1/1">
+${trksXml}
+</gpx>`;
+        downloadFile(gpx, `terratrace-tracks-${Date.now()}.gpx`, 'application/gpx+xml');
+        showToast('Exported GPX!', 'success');
+      }
+
+      function importGeoJSON(file) {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try {
+            const data = JSON.parse(e.target.result);
+            if (!data || !Array.isArray(data.features)) throw new Error('Invalid GeoJSON');
+            let addedT = 0, addedTr = 0;
+            data.features.forEach((f) => {
+              if (!f.geometry) return;
+              const props = f.properties || {};
+              if (f.geometry.type === 'Polygon' && f.geometry.coordinates[0]) {
+                const pts = f.geometry.coordinates[0].slice(0, -1).map((c) => [c[1], c[0]]);
+                if (pts.length >= 3) {
+                  state.territories.unshift({
+                    id: 'ter_' + Date.now() + Math.random(),
+                    name: props.name || 'Imported Territory',
+                    notes: props.notes || '',
+                    color: props.color || TERRITORY_COLORS[0],
+                    points: pts,
+                    perimeter: polygonPerimeterMeters(pts),
+                    area: geodesicAreaSqMeters(pts),
+                    visible: true,
+                    createdAt: Date.now(),
+                  });
+                  addedT++;
+                }
+              } else if (f.geometry.type === 'LineString' && f.geometry.coordinates.length >= 2) {
+                const pts = f.geometry.coordinates.map((c, i) => ({
+                  lat: c[1],
+                  lng: c[0],
+                  t: (props.startTime || Date.now()) + i * 1000,
+                  acc: 10,
+                  spd: 1.5,
+                }));
+                let dist = 0;
+                for (let i = 1; i < pts.length; i++) {
+                  dist += haversineMeters(pts[i - 1].lat, pts[i - 1].lng, pts[i].lat, pts[i].lng);
+                }
+                state.tracks.unshift({
+                  id: 'trk_' + Date.now() + Math.random(),
+                  name: props.name || 'Imported Track',
+                  startTime: props.startTime || Date.now(),
+                  elapsedMs: props.elapsedMs || pts.length * 1000,
+                  distance: dist,
+                  color: props.color || '#06b6d4',
+                  points: pts,
+                });
+                addedTr++;
+              }
+            });
+            saveData();
+            renderAll();
+            showToast(`Imported ${addedT} territories & ${addedTr} tracks`, 'success');
+          } catch (err) {
+            showToast('Failed to parse GeoJSON file.', 'error');
+          }
+        };
+        reader.readAsText(file);
+      }
+
+      function downloadFile(content, filename, mime) {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+
+      // ---------- UTILITIES ----------
+      function zoomToLatLngs(latlngs) {
+        if (!latlngs || latlngs.length === 0) return;
+        state.followGPS = false;
+        updateFollowButtonUI();
+        const bounds = L.latLngBounds(latlngs);
+        map.fitBounds(bounds, { padding: [55, 55], maxZoom: 18 });
+      }
+
+      function escapeHtml(str) {
+        return String(str).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+      }
+
+      function escapeXml(str) {
+        return String(str).replace(/[<>&'"]/g, (m) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[m]));
+      }
+
+      function updateFollowButtonUI() {
+        const btn = $('btn-follow');
+        if (state.followGPS) {
+          btn.classList.add('text-emerald-400', 'border-emerald-500/40');
+          btn.classList.remove('text-slate-400');
+        } else {
+          btn.classList.remove('text-emerald-400', 'border-emerald-500/40');
+          btn.classList.add('text-slate-400');
+        }
+      }
+
+      function updateAllTracksBtnUI() {
+        const btn = $('btn-all-tracks');
+        btn.classList.toggle('text-cyan-400', state.showAllTracks);
+        btn.classList.toggle('border-cyan-500/40', state.showAllTracks);
+        $('btn-toggle-all-tracks-drawer').textContent = state.showAllTracks ? 'Hide All on Map' : 'Show All on Map';
+      }
+
+      // ---------- DRAWER CONTROLS ----------
+      function openDrawer(tabName) {
+        $('drawer-backdrop').classList.remove('hidden');
+        $('drawer').classList.remove('translate-y-full', 'md:translate-x-full');
+        if (tabName) switchDrawerTab(tabName);
+      }
+
+      function closeDrawer() {
+        $('drawer-backdrop').classList.add('hidden');
+        $('drawer').classList.add('translate-y-full', 'md:translate-x-full');
+      }
+
+      function switchDrawerTab(tabName) {
+        document.querySelectorAll('.drawer-tab').forEach((btn) => {
+          const active = btn.dataset.tab === tabName;
+          btn.className = active
+            ? 'drawer-tab py-2 rounded-xl text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+            : 'drawer-tab py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white';
+        });
+        document.querySelectorAll('.tab-panel').forEach((panel) => {
+          panel.classList.toggle('hidden', panel.id !== `tab-${tabName}`);
+        });
+      }
+
+      // ---------- EVENT LISTENERS ----------
+      function bindEvents() {
+        // Primary Dock
+        $('btn-record').onclick = () => {
+          if (!state.isRecording) startRecording(false);
+          else if (state.isPaused) resumeRecording();
+          else pauseRecording();
+        };
+        $('btn-stop').onclick = stopRecording;
+
+        $('btn-simulate').onclick = () => {
+          if (state.isRecording && state.isSimulating) {
+            stopRecording();
+          } else if (state.isRecording) {
+            showToast('Finish current GPS track before starting Demo Sim.', 'warn');
+          } else {
+            startRecording(true);
+          }
+        };
+
+        $('btn-pin-mode').onclick = () => togglePinMode();
+        $('btn-pin-gps').onclick = () => {
+          const pos = state.lastPosition
+            ? [state.lastPosition.lat, state.lastPosition.lng]
+            : [map.getCenter().lat, map.getCenter().lng];
+          addPinPoint(pos[0], pos[1]);
+        };
+        $('btn-pin-undo').onclick = () => {
+          state.pinPoints.pop();
+          renderPinPreview();
+        };
+        $('btn-pin-cancel').onclick = () => togglePinMode(false);
+        $('btn-pin-finish').onclick = () => {
+          if (state.pinPoints.length < 3) return;
+          openTerritoryModal({
+            mode: 'pin',
+            points: state.pinPoints.slice(),
+            defaultName: `Pinned Area ${state.territories.length + 1}`,
+          });
+        };
+
+        // Right Map Controls
+        $('btn-follow').onclick = () => {
+          state.followGPS = true;
+          updateFollowButtonUI();
+          if (state.lastPosition) {
+            map.setView([state.lastPosition.lat, state.lastPosition.lng], Math.max(map.getZoom(), 16));
+          } else {
+            showToast('Waiting for GPS fix...', 'info');
+          }
+        };
+
+        $('btn-map-style').onclick = () => {
+          const nextIdx = (state.settings.mapStyleIndex + 1) % MAP_STYLES.length;
+          applyMapStyle(nextIdx);
+          showToast(`Map style: ${MAP_STYLES[nextIdx].label}`, 'info');
+        };
+
+        $('btn-all-tracks').onclick = () => {
+          state.showAllTracks = !state.showAllTracks;
+          renderAllTracksOnMap();
+          updateAllTracksBtnUI();
+          showToast(state.showAllTracks ? 'Showing all historical tracks' : 'Historical tracks hidden', 'info');
+        };
+        $('btn-toggle-all-tracks-drawer').onclick = () => $('btn-all-tracks').click();
+
+        $('btn-units').onclick = () => {
+          state.settings.units = state.settings.units === 'metric' ? 'imperial' : 'metric';
+          $('btn-units').textContent = state.settings.units === 'metric' ? 'KM' : 'MI';
+          saveData();
+          renderAll();
+          showToast(`Units switched to ${state.settings.units === 'metric' ? 'Metric' : 'Imperial'}`, 'info');
+        };
+
+        $('btn-wakelock').onclick = async () => {
+          state.wakeLockEnabled = !state.wakeLockEnabled;
+          const btn = $('btn-wakelock');
+          btn.classList.toggle('text-amber-400', state.wakeLockEnabled);
+          btn.classList.toggle('border-amber-500/40', state.wakeLockEnabled);
+          if (state.wakeLockEnabled) {
+            await requestWakeLock();
+            showToast('Screen Wake Lock enabled', 'success');
+          } else {
+            releaseWakeLock();
+            showToast('Screen Wake Lock disabled', 'info');
+          }
+        };
+
+        // Drawer
+        $('btn-open-drawer').onclick = () => openDrawer();
+        $('btn-close-drawer').onclick = closeDrawer;
+        $('drawer-backdrop').onclick = closeDrawer;
+        document.querySelectorAll('.drawer-tab').forEach((btn) => {
+          btn.onclick = () => switchDrawerTab(btn.dataset.tab);
+        });
+        $('btn-new-territory-pin').onclick = () => {
+          closeDrawer();
+          togglePinMode(true);
+        };
+
+        // Replay Controls
+        $('btn-launch-replay').onclick = () => {
+          const val = $('replay-source-select').value;
+          closeDrawer();
+          startReplay(val);
+        };
+        $('btn-replay-close').onclick = stopReplay;
+        $('btn-replay-playpause').onclick = () => {
+          if (state.replay.index >= state.replay.points.length - 1) state.replay.index = 0;
+          state.replay.playing = !state.replay.playing;
+          if (state.replay.playing) runReplayLoop();
+          else {
+            clearInterval(state.replay.timer);
+            updateReplayPlayIcon();
+          }
+        };
+        $('replay-scrubber').oninput = (e) => {
+          state.replay.index = Number(e.target.value);
+          updateReplayFrame(state.replay.index);
+        };
+        $('btn-replay-speed').onclick = () => {
+          const speeds = [1, 5, 20];
+          const next = speeds[(speeds.indexOf(state.replay.speed) + 1) % speeds.length];
+          state.replay.speed = next;
+          $('btn-replay-speed').textContent = `${next}x`;
+          if (state.replay.playing) runReplayLoop();
+        };
+
+        // Territory Modal
+        $('btn-close-territory-modal').onclick = () => $('modal-territory').classList.add('hidden');
+        $('btn-territory-skip').onclick = () => {
+          $('modal-territory').classList.add('hidden');
+          showToast('Track saved to history!', 'success');
+        };
+        $('btn-territory-save').onclick = saveTerritoryFromModal;
+        document.querySelectorAll('.shape-opt-btn').forEach((btn) => {
+          btn.onclick = () => {
+            state.modalShape = btn.dataset.shape;
+            document.querySelectorAll('.shape-opt-btn').forEach((b) => {
+              const active = b.dataset.shape === state.modalShape;
+              b.className = active
+                ? 'shape-opt-btn py-2 rounded-xl text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                : 'shape-opt-btn py-2 rounded-xl text-xs font-semibold bg-slate-900 text-slate-400 border border-slate-700';
+            });
+            updateModalPreviewMetrics();
+          };
+        });
+
+        // GPS Error Modal
+        $('btn-gps-error-close').onclick = () => $('modal-gps-error').classList.add('hidden');
+        $('btn-gps-error-sim').onclick = () => {
+          $('modal-gps-error').classList.add('hidden');
+          if (state.isRecording) stopRecording();
+          startRecording(true);
+        };
+
+        // Settings & Export
+        $('setting-max-acc').oninput = (e) => {
+          state.settings.maxAccuracy = Number(e.target.value);
+          $('setting-max-acc-val').textContent = `${state.settings.maxAccuracy} m`;
+          saveData();
+        };
+        $('setting-min-step').oninput = (e) => {
+          state.settings.minStep = Number(e.target.value);
+          $('setting-min-step-val').textContent = `${state.settings.minStep} m`;
+          saveData();
+        };
+        $('btn-export-geojson').onclick = exportGeoJSON;
+        $('btn-export-gpx').onclick = exportGPX;
+        $('input-import-geojson').onchange = (e) => {
+          if (e.target.files[0]) importGeoJSON(e.target.files[0]);
+          e.target.value = '';
+        };
+        $('btn-clear-all').onclick = () => {
+          state.tracks = [];
+          state.territories = [];
+          saveData();
+          renderAll();
+          showToast('All saved tracks and territories cleared.', 'warn');
+        };
+      }
+
+      // ---------- BOOTSTRAP ----------
+      window.addEventListener('DOMContentLoaded', () => {
+        loadData();
+        $('btn-units').textContent = state.settings.units === 'metric' ? 'KM' : 'MI';
+        $('setting-max-acc').value = state.settings.maxAccuracy;
+        $('setting-max-acc-val').textContent = `${state.settings.maxAccuracy} m`;
+        $('setting-min-step').value = state.settings.minStep;
+        $('setting-min-step-val').textContent = `${state.settings.minStep} m`;
+
+        initMap();
+        bindEvents();
+        renderAll();
+      });
+    })();
+  </script>
+</body>
+</html>
