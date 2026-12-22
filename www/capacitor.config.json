@@ -1,0 +1,8 @@
+{
+  "appId": "com.terratrace.gps",
+  "appName": "TerraTrace",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  }
+}
