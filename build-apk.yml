@@ -30,12 +30,12 @@ jobs:
       - name: Generate Android project
         run: npx cap add android
 
-      - name: Add GPS permissions to AndroidManifest.xml
+      - name: Add GPS permissions and Maven mirror
         run: |
           node -e '
             const fs = require("fs");
-            const file = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(file, "utf8");
+            const manifest = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifest, "utf8");
             const perms = [
               "    <uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />",
               "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />",
@@ -43,7 +43,20 @@ jobs:
             ].join("\n");
             if (!xml.includes("ACCESS_FINE_LOCATION")) {
               xml = xml.replace("<application", perms + "\n    <application");
-              fs.writeFileSync(file, xml);
+              fs.writeFileSync(manifest, xml);
+            }
+            const gradleFiles = [
+              "android/build.gradle",
+              "android/capacitor-cordova-android-plugins/build.gradle",
+              "node_modules/@capacitor/android/capacitor/build.gradle"
+            ];
+            for (const f of gradleFiles) {
+              if (!fs.existsSync(f)) continue;
+              let txt = fs.readFileSync(f, "utf8");
+              if (!txt.includes("maven-central.storage-download.googleapis.com")) {
+                txt = txt.replace(/mavenCentral\(\)/g, "maven { url \"https://maven-central.storage-download.googleapis.com/maven2/\" }\n        mavenCentral()");
+                fs.writeFileSync(f, txt);
+              }
             }
           '
 
