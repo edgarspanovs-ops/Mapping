@@ -24,54 +24,186 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Configure Google Maven Central mirror
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
-          def mirrorUri = new java.net.URI("https://maven-central.storage-download.googleapis.com/maven2/")
-
-          def redirectMavenCentral = { repos ->
-              repos.all { repo ->
-                  if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.setUrl(mirrorUri)
-                      }
-                  }
-              }
-          }
-
-          gradle.settingsEvaluated { settings ->
-              redirectMavenCentral(settings.pluginManagement.repositories)
-              redirectMavenCentral(settings.dependencyResolutionManagement.repositories)
-          }
-
-          gradle.allprojects { proj ->
-              redirectMavenCentral(proj.buildscript.repositories)
-              redirectMavenCentral(proj.repositories)
-          }
-          EOF
-
       - name: Install dependencies
         run: npm install
 
       - name: Generate Android project
         run: npx cap add android
 
-      - name: Add GPS permissions to AndroidManifest.xml
+      - name: Configure background GPS and Maven mirror
         run: |
           node -e '
             const fs = require("fs");
-            const file = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(file, "utf8");
+
+            // 1. Add foreground + background GPS permissions to AndroidManifest.xml
+            const manifest = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifest, "utf8");
             const perms = [
               "    <uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />",
               "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />",
+              "    <uses-permission android:name=\"android.permission.ACCESS_BACKGROUND_LOCATION\" />",
+              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />",
+              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_LOCATION\" />",
+              "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />",
               "    <uses-feature android:name=\"android.hardware.location.gps\" android:required=\"false\" />"
             ].join("\n");
-            if (!xml.includes("ACCESS_FINE_LOCATION")) {
+            if (!xml.includes("FOREGROUND_SERVICE_LOCATION")) {
               xml = xml.replace("<application", perms + "\n    <application");
-              fs.writeFileSync(file, xml);
+              fs.writeFileSync(manifest, xml);
+            }
+
+            // 2. Add Google Maven Central mirror to avoid HTTP 429 rate limits
+            const gradleFiles = [
+              "android/build.gradle",
+              "android/capacitor-cordova-android-plugins/build.gradle",
+              "node_modules/@capacitor/android/capacitor/build.gradle",
+              "node_modules/@capacitor-community/background-geolocation/android/build.gradle"
+            ];
+            for (const f of gradleFiles) {
+              if (!fs.existsSync(f)) continue;
+              let txt = fs.readFileSync(f, "utf8");
+              if (!txt.includes("maven-central.storage-download.googleapis.com")) {
+                txt = txt.replace(
+                  /mavenCentral\(\)/g,
+                  "maven { url \"https://maven-central.storage-download.googleapis.com/maven2/\" }\n        mavenCentral()"
+                );
+                fs.writeFileSync(f, txt);
+              }
+            }
+
+            // 3. Inject native background GPS bridge into www/index.html for APK builds
+            const bridgeJs = `(function () {
+              function getBgPlugin() {
+                return window.Capacitor &&
+                  typeof window.Capacitor.isNativePlatform === "function" &&
+                  window.Capacitor.isNativePlatform() &&
+                  window.Capacitor.Plugins &&
+                  window.Capacitor.Plugins.BackgroundGeolocation;
+              }
+              const origGeo = navigator.geolocation;
+              const origWatch = origGeo && origGeo.watchPosition ? origGeo.watchPosition.bind(origGeo) : null;
+              const origClear = origGeo && origGeo.clearWatch ? origGeo.clearWatch.bind(origGeo) : null;
+              const origGet = origGeo && origGeo.getCurrentPosition ? origGeo.getCurrentPosition.bind(origGeo) : null;
+              let nextId = 1;
+              const watchers = new Map();
+
+              function toGeoPos(loc) {
+                return {
+                  coords: {
+                    latitude: loc.latitude,
+                    longitude: loc.longitude,
+                    accuracy: typeof loc.accuracy === "number" ? loc.accuracy : 10,
+                    altitude: loc.altitude ?? null,
+                    altitudeAccuracy: loc.altitudeAccuracy ?? null,
+                    heading: loc.bearing ?? null,
+                    speed: loc.speed ?? null
+                  },
+                  timestamp: loc.time || Date.now()
+                };
+              }
+
+              function nativeWatch(success, error, opts) {
+                const bg = getBgPlugin();
+                if (!bg) return origWatch ? origWatch(success, error, opts) : 0;
+                const localId = nextId++;
+                const entry = { nativeId: null, cleared: false };
+                watchers.set(localId, entry);
+                Promise.resolve(
+                  bg.addWatcher(
+                    {
+                      backgroundTitle: "TerraTrace GPS Active",
+                      backgroundMessage: "Recording your route and distance in the background.",
+                      requestPermissions: true,
+                      stale: false,
+                      distanceFilter: 2
+                    },
+                    function (location, err) {
+                      if (entry.cleared) return;
+                      if (err) {
+                        if (error) {
+                          error({
+                            code: err.code === "NOT_AUTHORIZED" ? 1 : 2,
+                            message: err.message || "GPS unavailable"
+                          });
+                        }
+                        return;
+                      }
+                      if (location && success) success(toGeoPos(location));
+                    }
+                  )
+                ).then(function (nativeId) {
+                  if (entry.cleared) {
+                    bg.removeWatcher({ id: nativeId }).catch(function () {});
+                  } else {
+                    entry.nativeId = nativeId;
+                  }
+                }).catch(function (e) {
+                  if (error && !entry.cleared) error({ code: 2, message: (e && e.message) || "Background GPS failed" });
+                });
+                return localId;
+              }
+
+              function nativeClear(localId) {
+                const entry = watchers.get(localId);
+                if (!entry) {
+                  if (origClear) origClear(localId);
+                  return;
+                }
+                entry.cleared = true;
+                watchers.delete(localId);
+                const bg = getBgPlugin();
+                if (bg && entry.nativeId) {
+                  bg.removeWatcher({ id: entry.nativeId }).catch(function () {});
+                }
+              }
+
+              function nativeGetCurrent(success, error, opts) {
+                const bg = getBgPlugin();
+                if (!bg) return origGet ? origGet(success, error, opts) : undefined;
+                let done = false;
+                const id = nativeWatch(
+                  function (pos) {
+                    if (done) return;
+                    done = true;
+                    nativeClear(id);
+                    if (success) success(pos);
+                  },
+                  function (err) {
+                    if (done) return;
+                    done = true;
+                    nativeClear(id);
+                    if (error) error(err);
+                  },
+                  opts
+                );
+              }
+
+              if (origGeo) {
+                try {
+                  Object.defineProperty(origGeo, "watchPosition", { value: nativeWatch, configurable: true, writable: true });
+                  Object.defineProperty(origGeo, "clearWatch", { value: nativeClear, configurable: true, writable: true });
+                  Object.defineProperty(origGeo, "getCurrentPosition", { value: nativeGetCurrent, configurable: true, writable: true });
+                } catch (e) {
+                  if (window.Geolocation && window.Geolocation.prototype) {
+                    window.Geolocation.prototype.watchPosition = nativeWatch;
+                    window.Geolocation.prototype.clearWatch = nativeClear;
+                    window.Geolocation.prototype.getCurrentPosition = nativeGetCurrent;
+                  }
+                }
+              }
+            })();`;
+
+            fs.writeFileSync("www/bg-gps-bridge.js", bridgeJs);
+            const htmlFile = "www/index.html";
+            if (fs.existsSync(htmlFile)) {
+              let html = fs.readFileSync(htmlFile, "utf8");
+              if (!html.includes("bg-gps-bridge.js")) {
+                const tag = "<script src=\"bg-gps-bridge.js\"></script>";
+                html = /<head[^>]*>/i.test(html)
+                  ? html.replace(/<head[^>]*>/i, (m) => m + "\n  " + tag)
+                  : tag + "\n" + html;
+                fs.writeFileSync(htmlFile, html);
+              }
             }
           '
 
