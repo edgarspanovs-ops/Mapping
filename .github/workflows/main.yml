@@ -30,182 +30,870 @@ jobs:
       - name: Generate Android project
         run: npx cap add android
 
-      - name: Configure background GPS and Maven mirror
+      - name: Install Persistent GPS Service, Safe Top Margin, and Maven mirror
         run: |
-          node -e '
-            const fs = require("fs");
+          cat << 'SCRIPT_EOF' > setup-persistent-gps.cjs
+          const fs = require("fs");
+          const path = require("path");
 
-            // 1. Add foreground + background GPS permissions to AndroidManifest.xml
-            const manifest = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(manifest, "utf8");
-            const perms = [
-              "    <uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />",
-              "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />",
-              "    <uses-permission android:name=\"android.permission.ACCESS_BACKGROUND_LOCATION\" />",
-              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />",
-              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_LOCATION\" />",
-              "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />",
-              "    <uses-feature android:name=\"android.hardware.location.gps\" android:required=\"false\" />"
-            ].join("\n");
-            if (!xml.includes("FOREGROUND_SERVICE_LOCATION")) {
-              xml = xml.replace("<application", perms + "\n    <application");
-              fs.writeFileSync(manifest, xml);
-            }
+          // 1. Ensure Capacitor uses legacy bridge for uninterrupted background JS events
+          if (fs.existsSync("capacitor.config.json")) {
+            const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+            cfg.android = Object.assign({}, cfg.android, { useLegacyBridge: true });
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+          }
 
-            // 2. Add Google Maven Central mirror to avoid HTTP 429 rate limits
-            const gradleFiles = [
-              "android/build.gradle",
-              "android/capacitor-cordova-android-plugins/build.gradle",
-              "node_modules/@capacitor/android/capacitor/build.gradle",
-              "node_modules/@capacitor-community/background-geolocation/android/build.gradle"
-            ];
-            for (const f of gradleFiles) {
-              if (!fs.existsSync(f)) continue;
-              let txt = fs.readFileSync(f, "utf8");
-              if (!txt.includes("maven-central.storage-download.googleapis.com")) {
-                txt = txt.replace(
-                  /mavenCentral\(\)/g,
-                  "maven { url \"https://maven-central.storage-download.googleapis.com/maven2/\" }\n        mavenCentral()"
-                );
-                fs.writeFileSync(f, txt);
+          // 2. Patch AndroidManifest.xml with persistent service, boot receiver, and permissions
+          const manifestPath = "android/app/src/main/AndroidManifest.xml";
+          let xml = fs.readFileSync(manifestPath, "utf8");
+          const perms = [
+            '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+            '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
+            '    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />',
+            '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+            '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
+            '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+            '    <uses-permission android:name="android.permission.WAKE_LOCK" />',
+            '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
+            '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
+            '    <uses-feature android:name="android.hardware.location.gps" android:required="false" />'
+          ];
+          const missingPerms = perms.filter((p) => !xml.includes(p.trim()));
+          if (missingPerms.length > 0) {
+            xml = xml.replace("<application", missingPerms.join("\n") + "\n    <application");
+          }
+          const serviceAndReceiver = String.raw`
+                  <service
+                      android:name="com.terratrace.gps.PersistentGpsService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:stopWithTask="false"
+                      android:foregroundServiceType="location" />
+
+                  <receiver
+                      android:name="com.terratrace.gps.BootReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+          `;
+          if (!xml.includes("com.terratrace.gps.PersistentGpsService")) {
+            xml = xml.replace("</application>", serviceAndReceiver + "\n    </application>");
+          }
+          fs.writeFileSync(manifestPath, xml);
+
+          // 3. Write native Java classes for sticky persistent GPS recording + top bar clearance
+          const javaDir = "android/app/src/main/java/com/terratrace/gps";
+          fs.mkdirSync(javaDir, { recursive: true });
+
+          const serviceJava = String.raw`package com.terratrace.gps;
+
+          import android.Manifest;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileReader;
+          import java.io.FileWriter;
+
+          public class PersistentGpsService extends Service {
+              private static final String PREFS = "terratrace_persistent_gps";
+              private static final String KEY_RECORDING = "is_recording";
+              private static final String TRACK_FILE = "terratrace_active_track.jsonl";
+              private static final String CHANNEL_ID = "terratrace_recording_channel";
+              private static final int NOTIFICATION_ID = 7001;
+              private static final Object FILE_LOCK = new Object();
+
+              public interface LiveCallback {
+                  void onLocation(JSONObject loc);
               }
-            }
 
-            // 3. Inject native background GPS bridge into www/index.html for APK builds
-            const bridgeJs = `(function () {
-              function getBgPlugin() {
-                return window.Capacitor &&
-                  typeof window.Capacitor.isNativePlatform === "function" &&
-                  window.Capacitor.isNativePlatform() &&
-                  window.Capacitor.Plugins &&
-                  window.Capacitor.Plugins.BackgroundGeolocation;
-              }
-              const origGeo = navigator.geolocation;
-              const origWatch = origGeo && origGeo.watchPosition ? origGeo.watchPosition.bind(origGeo) : null;
-              const origClear = origGeo && origGeo.clearWatch ? origGeo.clearWatch.bind(origGeo) : null;
-              const origGet = origGeo && origGeo.getCurrentPosition ? origGeo.getCurrentPosition.bind(origGeo) : null;
-              let nextId = 1;
-              const watchers = new Map();
+              private static volatile LiveCallback liveCallback;
 
-              function toGeoPos(loc) {
-                return {
-                  coords: {
-                    latitude: loc.latitude,
-                    longitude: loc.longitude,
-                    accuracy: typeof loc.accuracy === "number" ? loc.accuracy : 10,
-                    altitude: loc.altitude ?? null,
-                    altitudeAccuracy: loc.altitudeAccuracy ?? null,
-                    heading: loc.bearing ?? null,
-                    speed: loc.speed ?? null
-                  },
-                  timestamp: loc.time || Date.now()
-                };
+              private LocationManager locationManager;
+              private PowerManager.WakeLock wakeLock;
+              private boolean listening = false;
+              private int savedPoints = 0;
+              private long lastGpsFixMs = 0L;
+
+              public static void setLiveCallback(LiveCallback cb) {
+                  liveCallback = cb;
               }
 
-              function nativeWatch(success, error, opts) {
-                const bg = getBgPlugin();
-                if (!bg) return origWatch ? origWatch(success, error, opts) : 0;
-                const localId = nextId++;
-                const entry = { nativeId: null, cleared: false };
-                watchers.set(localId, entry);
-                Promise.resolve(
-                  bg.addWatcher(
-                    {
-                      backgroundTitle: "TerraTrace GPS Active",
-                      backgroundMessage: "Recording your route and distance in the background.",
-                      requestPermissions: true,
-                      stale: false,
-                      distanceFilter: 2
-                    },
-                    function (location, err) {
-                      if (entry.cleared) return;
-                      if (err) {
-                        if (error) {
-                          error({
-                            code: err.code === "NOT_AUTHORIZED" ? 1 : 2,
-                            message: err.message || "GPS unavailable"
-                          });
-                        }
-                        return;
+              public static boolean isRecording(Context ctx) {
+                  SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  return sp.getBoolean(KEY_RECORDING, false);
+              }
+
+              public static void setRecording(Context ctx, boolean recording) {
+                  SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  sp.edit().putBoolean(KEY_RECORDING, recording).commit();
+              }
+
+              public static void clearTrack(Context ctx) {
+                  synchronized (FILE_LOCK) {
+                      File f = new File(ctx.getFilesDir(), TRACK_FILE);
+                      if (f.exists()) {
+                          f.delete();
                       }
-                      if (location && success) success(toGeoPos(location));
-                    }
-                  )
-                ).then(function (nativeId) {
-                  if (entry.cleared) {
-                    bg.removeWatcher({ id: nativeId }).catch(function () {});
+                  }
+              }
+
+              public static JSONArray readTrack(Context ctx) {
+                  JSONArray arr = new JSONArray();
+                  synchronized (FILE_LOCK) {
+                      File f = new File(ctx.getFilesDir(), TRACK_FILE);
+                      if (!f.exists()) return arr;
+                      try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                          String line;
+                          while ((line = br.readLine()) != null) {
+                              if (line.trim().isEmpty()) continue;
+                              try {
+                                  arr.put(new JSONObject(line));
+                              } catch (Exception ignored) {}
+                          }
+                      } catch (Exception ignored) {}
+                  }
+                  return arr;
+              }
+
+              private void appendPoint(JSONObject obj) {
+                  synchronized (FILE_LOCK) {
+                      File f = new File(getFilesDir(), TRACK_FILE);
+                      try (FileWriter fw = new FileWriter(f, true)) {
+                          fw.write(obj.toString() + "\n");
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private final LocationListener listener = new LocationListener() {
+                  @Override
+                  public void onLocationChanged(Location loc) {
+                      if (loc == null) return;
+                      long now = System.currentTimeMillis();
+                      String provider = loc.getProvider();
+                      if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                          lastGpsFixMs = now;
+                      } else if ((now - lastGpsFixMs) < 10000L || (loc.hasAccuracy() && loc.getAccuracy() > 60f)) {
+                          return;
+                      }
+                      try {
+                          JSONObject obj = new JSONObject();
+                          obj.put("latitude", loc.getLatitude());
+                          obj.put("longitude", loc.getLongitude());
+                          obj.put("accuracy", loc.hasAccuracy() ? loc.getAccuracy() : 10.0);
+                          if (loc.hasAltitude()) obj.put("altitude", loc.getAltitude());
+                          if (loc.hasSpeed()) obj.put("speed", loc.getSpeed());
+                          if (loc.hasBearing()) obj.put("bearing", loc.getBearing());
+                          obj.put("time", loc.getTime() > 0 ? loc.getTime() : now);
+
+                          if (isRecording(PersistentGpsService.this)) {
+                              appendPoint(obj);
+                              savedPoints++;
+                              if (savedPoints == 1 || savedPoints % 5 == 0) {
+                                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                                  if (nm != null) {
+                                      nm.notify(NOTIFICATION_ID, buildNotification("Recording active (" + savedPoints + " pts) • Press Stop in app to end"));
+                                  }
+                              }
+                          }
+                          LiveCallback cb = liveCallback;
+                          if (cb != null) cb.onLocation(obj);
+                      } catch (Exception ignored) {}
+                  }
+
+                  @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
+                  @Override public void onProviderEnabled(String provider) {}
+                  @Override public void onProviderDisabled(String provider) {}
+              };
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (!isRecording(this)) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  createNotificationChannel();
+                  savedPoints = readTrack(this).length();
+                  Notification n = buildNotification("Recording active • Press Stop in app to end");
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
                   } else {
-                    entry.nativeId = nativeId;
+                      startForeground(NOTIFICATION_ID, n);
                   }
-                }).catch(function (e) {
-                  if (error && !entry.cleared) error({ code: 2, message: (e && e.message) || "Background GPS failed" });
-                });
-                return localId;
+                  acquireWakeLock();
+                  startLocationUpdates();
+                  return START_STICKY;
               }
 
-              function nativeClear(localId) {
-                const entry = watchers.get(localId);
-                if (!entry) {
-                  if (origClear) origClear(localId);
-                  return;
-                }
-                entry.cleared = true;
-                watchers.delete(localId);
-                const bg = getBgPlugin();
-                if (bg && entry.nativeId) {
-                  bg.removeWatcher({ id: entry.nativeId }).catch(function () {});
-                }
+              private void acquireWakeLock() {
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
+                          wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TerraTrace::PersistentGpsLock");
+                          wakeLock.acquire();
+                      }
+                  } catch (Exception ignored) {}
               }
 
-              function nativeGetCurrent(success, error, opts) {
-                const bg = getBgPlugin();
-                if (!bg) return origGet ? origGet(success, error, opts) : undefined;
-                let done = false;
-                const id = nativeWatch(
-                  function (pos) {
-                    if (done) return;
-                    done = true;
-                    nativeClear(id);
-                    if (success) success(pos);
-                  },
-                  function (err) {
-                    if (done) return;
-                    done = true;
-                    nativeClear(id);
-                    if (error) error(err);
-                  },
-                  opts
-                );
-              }
-
-              if (origGeo) {
-                try {
-                  Object.defineProperty(origGeo, "watchPosition", { value: nativeWatch, configurable: true, writable: true });
-                  Object.defineProperty(origGeo, "clearWatch", { value: nativeClear, configurable: true, writable: true });
-                  Object.defineProperty(origGeo, "getCurrentPosition", { value: nativeGetCurrent, configurable: true, writable: true });
-                } catch (e) {
-                  if (window.Geolocation && window.Geolocation.prototype) {
-                    window.Geolocation.prototype.watchPosition = nativeWatch;
-                    window.Geolocation.prototype.clearWatch = nativeClear;
-                    window.Geolocation.prototype.getCurrentPosition = nativeGetCurrent;
+              private void startLocationUpdates() {
+                  if (listening) return;
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                          && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                      return;
                   }
-                }
+                  locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+                  if (locationManager == null) return;
+                  try {
+                      if (locationManager.getAllProviders().contains(LocationManager.GPS_PROVIDER)) {
+                          locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 2.0f, listener, Looper.getMainLooper());
+                      }
+                      if (locationManager.getAllProviders().contains(LocationManager.NETWORK_PROVIDER)) {
+                          locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 5.0f, listener, Looper.getMainLooper());
+                      }
+                      listening = true;
+                  } catch (Exception ignored) {}
               }
-            })();`;
 
-            fs.writeFileSync("www/bg-gps-bridge.js", bridgeJs);
-            const htmlFile = "www/index.html";
-            if (fs.existsSync(htmlFile)) {
-              let html = fs.readFileSync(htmlFile, "utf8");
-              if (!html.includes("bg-gps-bridge.js")) {
-                const tag = "<script src=\"bg-gps-bridge.js\"></script>";
-                html = /<head[^>]*>/i.test(html)
-                  ? html.replace(/<head[^>]*>/i, (m) => m + "\n  " + tag)
-                  : tag + "\n" + html;
-                fs.writeFileSync(htmlFile, html);
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(
+                              CHANNEL_ID,
+                              "TerraTrace Active Recording",
+                              NotificationManager.IMPORTANCE_LOW
+                      );
+                      ch.setDescription("Keeps GPS recording active until you press Stop");
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              private Notification buildNotification(String text) {
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent pi = PendingIntent.getActivity(
+                          this, 0, openIntent,
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                  );
+                  Notification.Builder b = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                          ? new Notification.Builder(this, CHANNEL_ID)
+                          : new Notification.Builder(this);
+                  b.setContentTitle("TerraTrace Recording")
+                   .setContentText(text)
+                   .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                   .setOngoing(true)
+                   .setContentIntent(pi);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+                  }
+                  return b.build();
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  // Do not stop when swiped away from Recent Apps
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (locationManager != null) {
+                      try { locationManager.removeUpdates(listener); } catch (Exception ignored) {}
+                  }
+                  listening = false;
+                  if (wakeLock != null && wakeLock.isHeld()) {
+                      try { wakeLock.release(); } catch (Exception ignored) {}
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          `;
+
+          const bootJava = String.raw`package com.terratrace.gps;
+
+          import android.Manifest;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (intent == null) return;
+                  String action = intent.getAction();
+                  if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
+                          && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+                      return;
+                  }
+                  if (!PersistentGpsService.isRecording(context)) return;
+                  if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                      return;
+                  }
+                  try {
+                      Intent svc = new Intent(context, PersistentGpsService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(svc);
+                      } else {
+                          context.startService(svc);
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          `;
+
+          const pluginJava = String.raw`package com.terratrace.gps;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.PermissionState;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.getcapacitor.annotation.Permission;
+          import com.getcapacitor.annotation.PermissionCallback;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          @CapacitorPlugin(
+              name = "PersistentGps",
+              permissions = {
+                  @Permission(
+                      alias = "location",
+                      strings = {
+                          Manifest.permission.ACCESS_FINE_LOCATION,
+                          Manifest.permission.ACCESS_COARSE_LOCATION
+                      }
+                  )
+              }
+          )
+          public class PersistentGpsPlugin extends Plugin {
+              private LocationManager fgLocationManager;
+              private boolean fgWatching = false;
+              private boolean jsWantsWatch = false;
+
+              private final LocationListener fgListener = new LocationListener() {
+                  @Override
+                  public void onLocationChanged(Location loc) {
+                      if (loc == null) return;
+                      try {
+                          JSObject obj = new JSObject();
+                          obj.put("latitude", loc.getLatitude());
+                          obj.put("longitude", loc.getLongitude());
+                          obj.put("accuracy", loc.hasAccuracy() ? loc.getAccuracy() : 10.0);
+                          if (loc.hasAltitude()) obj.put("altitude", loc.getAltitude());
+                          if (loc.hasSpeed()) obj.put("speed", loc.getSpeed());
+                          if (loc.hasBearing()) obj.put("bearing", loc.getBearing());
+                          obj.put("time", loc.getTime() > 0 ? loc.getTime() : System.currentTimeMillis());
+                          notifyListeners("location", obj);
+                      } catch (Exception ignored) {}
+                  }
+
+                  @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
+                  @Override public void onProviderEnabled(String provider) {}
+                  @Override public void onProviderDisabled(String provider) {}
+              };
+
+              @Override
+              public void load() {
+                  PersistentGpsService.setLiveCallback(obj -> {
+                      try {
+                          notifyListeners("location", JSObject.fromJSONObject(obj));
+                      } catch (Exception ignored) {}
+                  });
+              }
+
+              @Override
+              protected void handleOnDestroy() {
+                  PersistentGpsService.setLiveCallback(null);
+                  stopFgLocation();
+                  super.handleOnDestroy();
+              }
+
+              @PluginMethod
+              public void startWatch(PluginCall call) {
+                  jsWantsWatch = true;
+                  if (getPermissionState("location") != PermissionState.GRANTED) {
+                      requestPermissionForAlias("location", call, "onStartWatchPerm");
+                      return;
+                  }
+                  beginFgWatchIfNotRecording();
+                  call.resolve();
+              }
+
+              @PermissionCallback
+              private void onStartWatchPerm(PluginCall call) {
+                  if (getPermissionState("location") == PermissionState.GRANTED) {
+                      beginFgWatchIfNotRecording();
+                      call.resolve();
+                  } else {
+                      call.reject("Location permission denied", "NOT_AUTHORIZED");
+                  }
+              }
+
+              @PluginMethod
+              public void stopWatch(PluginCall call) {
+                  jsWantsWatch = false;
+                  stopFgLocation();
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void startRecording(PluginCall call) {
+                  if (getPermissionState("location") != PermissionState.GRANTED) {
+                      requestPermissionForAlias("location", call, "onStartRecordingPerm");
+                      return;
+                  }
+                  launchPersistentService(call);
+              }
+
+              @PermissionCallback
+              private void onStartRecordingPerm(PluginCall call) {
+                  if (getPermissionState("location") == PermissionState.GRANTED) {
+                      launchPersistentService(call);
+                  } else {
+                      call.reject("Location permission denied", "NOT_AUTHORIZED");
+                  }
+              }
+
+              private void launchPersistentService(PluginCall call) {
+                  Context ctx = getContext();
+                  stopFgLocation();
+                  PersistentGpsService.setRecording(ctx, true);
+                  Intent svc = new Intent(ctx, PersistentGpsService.class);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      ctx.startForegroundService(svc);
+                  } else {
+                      ctx.startService(svc);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33
+                          && ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                          && getActivity() != null) {
+                      getActivity().requestPermissions(new String[]{ Manifest.permission.POST_NOTIFICATIONS }, 1002);
+                  }
+                  JSObject res = new JSObject();
+                  res.put("recording", true);
+                  res.put("batteryIgnored", isBatteryIgnored(ctx));
+                  call.resolve(res);
+              }
+
+              @PluginMethod
+              public void stopRecording(PluginCall call) {
+                  Context ctx = getContext();
+                  PersistentGpsService.setRecording(ctx, false);
+                  PersistentGpsService.clearTrack(ctx);
+                  ctx.stopService(new Intent(ctx, PersistentGpsService.class));
+                  if (jsWantsWatch && getPermissionState("location") == PermissionState.GRANTED) {
+                      beginFgWatchIfNotRecording();
+                  }
+                  JSObject res = new JSObject();
+                  res.put("recording", false);
+                  call.resolve(res);
+              }
+
+              @PluginMethod
+              public void getState(PluginCall call) {
+                  Context ctx = getContext();
+                  boolean rec = PersistentGpsService.isRecording(ctx);
+                  if (rec && getPermissionState("location") == PermissionState.GRANTED) {
+                      try {
+                          Intent svc = new Intent(ctx, PersistentGpsService.class);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              ctx.startForegroundService(svc);
+                          } else {
+                              ctx.startService(svc);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+                  JSONArray raw = PersistentGpsService.readTrack(ctx);
+                  JSArray pts = new JSArray();
+                  for (int i = 0; i < raw.length(); i++) {
+                      try {
+                          pts.put(JSObject.fromJSONObject(raw.getJSONObject(i)));
+                      } catch (Exception ignored) {}
+                  }
+                  JSObject res = new JSObject();
+                  res.put("recording", rec);
+                  res.put("points", pts);
+                  res.put("batteryIgnored", isBatteryIgnored(ctx));
+                  call.resolve(res);
+              }
+
+              @PluginMethod
+              public void requestBatteryExemption(PluginCall call) {
+                  Context ctx = getContext();
+                  if (isBatteryIgnored(ctx)) {
+                      JSObject res = new JSObject();
+                      res.put("alreadyIgnored", true);
+                      call.resolve(res);
+                      return;
+                  }
+                  try {
+                      Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                      i.setData(Uri.parse("package:" + ctx.getPackageName()));
+                      if (getActivity() != null) {
+                          getActivity().startActivity(i);
+                      }
+                  } catch (Exception ignored) {}
+                  JSObject res = new JSObject();
+                  res.put("requested", true);
+                  call.resolve(res);
+              }
+
+              private boolean isBatteryIgnored(Context ctx) {
+                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                  return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+              }
+
+              private void beginFgWatchIfNotRecording() {
+                  Context ctx = getContext();
+                  if (PersistentGpsService.isRecording(ctx) || fgWatching) return;
+                  if (ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                          && ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                      return;
+                  }
+                  fgLocationManager = (LocationManager) ctx.getSystemService(Context.LOCATION_SERVICE);
+                  if (fgLocationManager == null) return;
+                  try {
+                      if (fgLocationManager.getAllProviders().contains(LocationManager.GPS_PROVIDER)) {
+                          fgLocationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 1.0f, fgListener, Looper.getMainLooper());
+                          Location last = fgLocationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                          if (last != null) fgListener.onLocationChanged(last);
+                      }
+                      if (fgLocationManager.getAllProviders().contains(LocationManager.NETWORK_PROVIDER)) {
+                          fgLocationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 4000L, 5.0f, fgListener, Looper.getMainLooper());
+                      }
+                      fgWatching = true;
+                  } catch (Exception ignored) {}
+              }
+
+              private void stopFgLocation() {
+                  if (fgLocationManager != null) {
+                      try { fgLocationManager.removeUpdates(fgListener); } catch (Exception ignored) {}
+                  }
+                  fgWatching = false;
+              }
+          }
+          `;
+
+          const mainActivityJava = String.raw`package com.terratrace.gps;
+
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.util.TypedValue;
+          import android.view.View;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(PersistentGpsPlugin.class);
+                  super.onCreate(savedInstanceState);
+
+                  int bgColor = Color.parseColor("#0b1120");
+                  getWindow().getDecorView().setBackgroundColor(bgColor);
+                  if (Build.VERSION.SDK_INT < 35) {
+                      getWindow().setStatusBarColor(bgColor);
+                      getWindow().setNavigationBarColor(bgColor);
+                  }
+                  WindowInsetsControllerCompat controller =
+                          WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  if (controller != null) {
+                      controller.setAppearanceLightStatusBars(false);
+                      controller.setAppearanceLightNavigationBars(false);
+                  }
+
+                  View content = findViewById(android.R.id.content);
+                  if (content != null) {
+                      content.setBackgroundColor(bgColor);
+                      int extraTopPx = (int) TypedValue.applyDimension(
+                              TypedValue.COMPLEX_UNIT_DIP, 24f, getResources().getDisplayMetrics()
+                      );
+                      ViewCompat.setOnApplyWindowInsetsListener(content, (v, windowInsets) -> {
+                          Insets bars = windowInsets.getInsets(
+                                  WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                          );
+                          Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                          v.setPadding(
+                                  bars.left,
+                                  bars.top + extraTopPx,
+                                  bars.right,
+                                  Math.max(bars.bottom, ime.bottom)
+                          );
+                          return WindowInsetsCompat.CONSUMED;
+                      });
+                      ViewCompat.requestApplyInsets(content);
+                  }
+              }
+          }
+          `;
+
+          fs.writeFileSync(path.join(javaDir, "PersistentGpsService.java"), serviceJava);
+          fs.writeFileSync(path.join(javaDir, "BootReceiver.java"), bootJava);
+          fs.writeFileSync(path.join(javaDir, "PersistentGpsPlugin.java"), pluginJava);
+          fs.writeFileSync(path.join(javaDir, "MainActivity.java"), mainActivityJava);
+
+          // 4. Add Google Maven Central mirror to avoid HTTP 429 rate limits
+          const gradleFiles = [
+            "android/build.gradle",
+            "android/capacitor-cordova-android-plugins/build.gradle",
+            "node_modules/@capacitor/android/capacitor/build.gradle",
+            "node_modules/@capacitor-community/background-geolocation/android/build.gradle"
+          ];
+          for (const f of gradleFiles) {
+            if (!fs.existsSync(f)) continue;
+            let txt = fs.readFileSync(f, "utf8");
+            if (!txt.includes("maven-central.storage-download.googleapis.com")) {
+              txt = txt.replace(
+                /mavenCentral\(\)/g,
+                'maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }\n        mavenCentral()'
+              );
+              fs.writeFileSync(f, txt);
+            }
+          }
+
+          // 5. Inject Persistent GPS bridge into www/index.html
+          const bridgeJs = String.raw`(function () {
+            function getPlugin() {
+              return window.Capacitor &&
+                typeof window.Capacitor.isNativePlatform === "function" &&
+                window.Capacitor.isNativePlatform() &&
+                window.Capacitor.Plugins &&
+                window.Capacitor.Plugins.PersistentGps;
+            }
+
+            var origGeo = navigator.geolocation;
+            var origWatch = origGeo && origGeo.watchPosition ? origGeo.watchPosition.bind(origGeo) : null;
+            var origClear = origGeo && origGeo.clearWatch ? origGeo.clearWatch.bind(origGeo) : null;
+            var origGet = origGeo && origGeo.getCurrentPosition ? origGeo.getCurrentPosition.bind(origGeo) : null;
+
+            var nextId = 1;
+            var watchers = new Map();
+            var listenerAttached = false;
+            var nativeRecording = false;
+            var autoResuming = false;
+
+            function toGeoPos(loc) {
+              return {
+                coords: {
+                  latitude: loc.latitude,
+                  longitude: loc.longitude,
+                  accuracy: typeof loc.accuracy === "number" ? loc.accuracy : 10,
+                  altitude: loc.altitude !== undefined ? loc.altitude : null,
+                  altitudeAccuracy: null,
+                  heading: loc.bearing !== undefined ? loc.bearing : null,
+                  speed: loc.speed !== undefined ? loc.speed : null
+                },
+                timestamp: loc.time || Date.now()
+              };
+            }
+
+            function dispatchLocation(loc) {
+              var pos = toGeoPos(loc);
+              watchers.forEach(function (w) {
+                try { if (w.success) w.success(pos); } catch (e) {}
+              });
+            }
+
+            function ensureNativeListener(plugin) {
+              if (listenerAttached || !plugin || typeof plugin.addListener !== "function") return;
+              listenerAttached = true;
+              plugin.addListener("location", dispatchLocation);
+            }
+
+            function nativeWatch(success, error, opts) {
+              var plugin = getPlugin();
+              if (!plugin) return origWatch ? origWatch(success, error, opts) : 0;
+              ensureNativeListener(plugin);
+              var id = nextId++;
+              watchers.set(id, { success: success, error: error });
+              plugin.startWatch().catch(function (err) {
+                if (error) {
+                  error({
+                    code: err && err.code === "NOT_AUTHORIZED" ? 1 : 2,
+                    message: (err && err.message) || "GPS unavailable"
+                  });
+                }
+              });
+              return id;
+            }
+
+            function nativeClear(id) {
+              if (!watchers.has(id)) {
+                if (origClear) origClear(id);
+                return;
+              }
+              watchers.delete(id);
+              var plugin = getPlugin();
+              if (plugin && watchers.size === 0 && !nativeRecording) {
+                plugin.stopWatch().catch(function () {});
               }
             }
-          '
+
+            function nativeGetCurrent(success, error, opts) {
+              var plugin = getPlugin();
+              if (!plugin) return origGet ? origGet(success, error, opts) : undefined;
+              var done = false;
+              var id = nativeWatch(
+                function (pos) {
+                  if (done) return;
+                  done = true;
+                  nativeClear(id);
+                  if (success) success(pos);
+                },
+                function (err) {
+                  if (done) return;
+                  done = true;
+                  nativeClear(id);
+                  if (error) error(err);
+                },
+                opts
+              );
+            }
+
+            if (origGeo) {
+              try {
+                Object.defineProperty(origGeo, "watchPosition", { value: nativeWatch, configurable: true, writable: true });
+                Object.defineProperty(origGeo, "clearWatch", { value: nativeClear, configurable: true, writable: true });
+                Object.defineProperty(origGeo, "getCurrentPosition", { value: nativeGetCurrent, configurable: true, writable: true });
+              } catch (e) {
+                if (window.Geolocation && window.Geolocation.prototype) {
+                  window.Geolocation.prototype.watchPosition = nativeWatch;
+                  window.Geolocation.prototype.clearWatch = nativeClear;
+                  window.Geolocation.prototype.getCurrentPosition = nativeGetCurrent;
+                }
+              }
+            }
+
+            function isInsideModal(el) {
+              return Boolean(el.closest('[class*="modal"], [id*="modal"], [role="dialog"]'));
+            }
+
+            function findRecordButton() {
+              var btns = document.querySelectorAll("button");
+              for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (isInsideModal(b)) continue;
+                var txt = (b.textContent || "").trim().toLowerCase();
+                if (/\brecord\b/.test(txt) && !/(demo|sim|stop|pause|delete|clear)/.test(txt)) {
+                  return b;
+                }
+              }
+              return null;
+            }
+
+            document.addEventListener("click", function (ev) {
+              var plugin = getPlugin();
+              if (!plugin || autoResuming) return;
+              var btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+              if (!btn || isInsideModal(btn)) return;
+
+              var txt = (btn.textContent || "").trim().toLowerCase();
+
+              if (/\brecord\b/.test(txt) && !/(demo|sim|stop|pause|delete|clear)/.test(txt)) {
+                ensureNativeListener(plugin);
+                plugin.startRecording().then(function (res) {
+                  nativeRecording = true;
+                  if (res && !res.batteryIgnored && !localStorage.getItem("tt_battery_prompted")) {
+                    localStorage.setItem("tt_battery_prompted", "1");
+                    plugin.requestBatteryExemption().catch(function () {});
+                  }
+                }).catch(function () {});
+                return;
+              }
+
+              if (/\b(stop|finish)\b/.test(txt) || (nativeRecording && /^\W*save\W*$/i.test(txt))) {
+                nativeRecording = false;
+                plugin.stopRecording().catch(function () {});
+              }
+            }, true);
+
+            window.addEventListener("DOMContentLoaded", function () {
+              var plugin = getPlugin();
+              if (!plugin) return;
+              ensureNativeListener(plugin);
+              setTimeout(function () {
+                plugin.getState().then(function (state) {
+                  if (!state || !state.recording) return;
+                  nativeRecording = true;
+                  var recBtn = findRecordButton();
+                  if (recBtn) {
+                    autoResuming = true;
+                    try { recBtn.click(); } catch (e) {}
+                    setTimeout(function () {
+                      autoResuming = false;
+                      var pts = Array.isArray(state.points) ? state.points : [];
+                      for (var i = 0; i < pts.length; i++) {
+                        dispatchLocation(pts[i]);
+                      }
+                    }, 250);
+                  }
+                }).catch(function () {});
+              }, 800);
+            });
+          })();
+          `;
+
+          fs.writeFileSync("www/bg-gps-bridge.js", bridgeJs);
+          const htmlFile = "www/index.html";
+          if (fs.existsSync(htmlFile)) {
+            let html = fs.readFileSync(htmlFile, "utf8");
+            if (!html.includes("bg-gps-bridge.js")) {
+              const tag = '<script src="bg-gps-bridge.js"></script>';
+              html = /<head[^>]*>/i.test(html)
+                ? html.replace(/<head[^>]*>/i, (m) => m + "\n  " + tag)
+                : tag + "\n" + html;
+              fs.writeFileSync(htmlFile, html);
+            }
+          }
+          SCRIPT_EOF
+          node setup-persistent-gps.cjs
 
       - name: Sync web assets to Android
         run: npx cap sync android
